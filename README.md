@@ -112,6 +112,8 @@ The UI is on NodePort **30808**. For a single node without a registry, build wit
 podman save garage-heimdall:rocm | sudo ctr --address /run/k3s/containerd/containerd.sock -n k8s.io images import -
 ```
 
+A complete worked example of a real install (single-node RKE2 on an AMD Strix Halo box, local image, host-folder data, faces from a Reachy robot's Qdrant, summaries from a local LLM) is in [deploy/examples/rke2-single-node-amd](deploy/examples/rke2-single-node-amd).
+
 ### First-time setup (5 minutes)
 
 1. **Settings → Vehicles:** add each vehicle with nickname, make, model, year, plate, whether it **backs in** or **parks nose-in**, its usual spot and a colour.
@@ -219,6 +221,7 @@ Video, plates, faces and snapshots stay on the box, in `DATA_DIR`. Face recognit
 - Plate reading at night depends on the plate being ~60+ px wide in the frame. A unique 3-character half is enough to identify a vehicle that's already registered; unknown plates are not tracked.
 - Only one vehicle without a visible plate can be told apart reliably. Several nose-in vehicles fall back to spot assignment.
 - Face recognition works best within a few metres of the camera (faces ≥ ~40 px wide). It works in infrared too.
+- Pet names are a best guess from colour (white markings or not) and only in daylight colour frames; small or far pets (a tail at the edge of the door) may not be detected at all.
 
 ## Repository layout
 
@@ -231,11 +234,17 @@ app/requirements.txt     pinned Python dependencies (PyTorch installed separatel
 Containerfile            SUSE BCI Python image, ROCm / CUDA / CPU via build args
 config/                  example config (copy to heimdall.json for a real install)
 deploy/kubernetes/       namespace, Deployment + PVC, Service (NodePort 30808), kustomization, Secret example
+deploy/examples/         worked examples of real installs (rke2-single-node-amd: Strix Halo, RKE2, no registry)
 docs/                    architecture, calibration, camera notes, faces, troubleshooting
 tools/                   offline test scripts (door similarity, OCR, detector) for tuning on saved frames
 tools/icon/              script that builds the icon set from the Harvey mascot
+LICENSE                  Apache License 2.0
 ```
 
 ## Troubleshooting
 
 See [docs/troubleshooting.md](docs/troubleshooting.md). The most common cases are a door stuck on the wrong state (fix it with the buttons), the video freezing in the browser, a camera refusing a second session, and faces not loading.
+
+## License
+
+Garage Heimdall is licensed under the [Apache License 2.0](LICENSE). The models and libraries it downloads keep their own licences; see the dependency table above.

@@ -1,0 +1,17 @@
+{
+  "site": {"name": "Garage", "timezone": "America/New_York"},
+  "vehicles": [
+    {"id": "pickup", "nickname": "Silverado EV", "make": "Chevrolet", "model": "Silverado EV", "plate": "ABC D12", "parks": "back-in", "spot": "left", "color": "#7f9cb8"},
+    {"id": "suv", "nickname": "Hummer EV", "make": "GMC", "model": "Hummer EV", "plate": "XYZ 345", "parks": "back-in", "spot": "right", "color": "#e0b25c"},
+    {"id": "crossover", "nickname": "Mach-E", "make": "Ford", "model": "Mustang Mach-E", "plate": null, "parks": "nose-in", "color": "#5cc4e0"}
+  ],
+  "areas": {"door": [0.245, 0.24, 0.785, 0.79], "parking": [0.24, 0.24, 0.79, 0.84], "spots": ["left", "right"]},
+  "detection": {"dogs": false},
+  "pets": [
+    {"name": "Whiskers", "species": "cat", "white_markings": false},
+    {"name": "Socks", "species": "cat", "white_markings": true}
+  ],
+  "faces": {"enabled": true, "qdrant_url": "http://qdrant.example.lan:6333", "collection": "face_embeddings", "threshold": 0.4,
+            "aliases": {"Jon": "John"}},
+  "summary": {"llm_url": "http://llm.llamacpp.svc:8080/v1", "model": "gpt-oss-120b"}
+}
