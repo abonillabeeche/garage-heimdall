@@ -226,12 +226,14 @@ Video, plates, faces and snapshots stay on the box, in `DATA_DIR`. Face recognit
 app/heimdall.py          the application (single file: pipeline, state, API)
 app/index.html           dashboard
 app/settings.html        settings page
+app/static/              icon set (favicon, tab and header logo, apple-touch icon)
 app/requirements.txt     pinned Python dependencies (PyTorch installed separately)
 Containerfile            SUSE BCI Python image, ROCm / CUDA / CPU via build args
 config/                  example config (copy to heimdall.json for a real install)
 deploy/kubernetes/       namespace, Deployment + PVC, Service (NodePort 30808), kustomization, Secret example
 docs/                    architecture, calibration, camera notes, faces, troubleshooting
 tools/                   offline test scripts (door similarity, OCR, detector) for tuning on saved frames
+tools/icon/              script that builds the icon set from the Harvey mascot
 ```
 
 ## Troubleshooting

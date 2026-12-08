@@ -7,5 +7,6 @@ refs/
 *.jpg
 *.png
 !docs/img/*.png
+!app/static/*.png
 __pycache__/
 .venv/

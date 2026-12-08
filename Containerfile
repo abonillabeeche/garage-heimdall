@@ -31,6 +31,7 @@ RUN mkdir -p /models/face && python3 -c "import urllib.request as u, os; b='http
 assert all(os.path.getsize('/models/face/' + f) > 200000 for f in os.listdir('/models/face'))"
 
 COPY app/heimdall.py app/index.html app/settings.html /app/
+COPY app/static/ /app/static/
 ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1 DATA_DIR=/data HEIMDALL_CONFIG=/config/heimdall.json
 VOLUME /data
 EXPOSE 8080 9100

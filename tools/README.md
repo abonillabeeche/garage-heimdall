@@ -9,3 +9,12 @@ podman run --rm -v $PWD:/g:Z garage-heimdall:rocm python3 /g/tools/dettest.py /g
 ```
 
 The door/parking fractions inside the scripts are the defaults; edit them to match your `areas`.
+
+## Icon
+
+`icon/make_icon.py` builds `app/static/` from the Harvey mascot (head-and-helmet crop, 300×300 transparent PNG, from the harvey project's `docs/images/harvey.png`): the helmet is recoloured to the dashboard teal, the headlamp becomes a camera lens with a REC dot, and a shield badge is added.
+
+```bash
+python3 -m venv /tmp/iconvenv && /tmp/iconvenv/bin/pip install pillow numpy
+/tmp/iconvenv/bin/python tools/icon/make_icon.py harvey-master.png app/static
+```

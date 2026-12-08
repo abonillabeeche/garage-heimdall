@@ -1081,6 +1081,13 @@ class H(BaseHTTPRequestHandler):
             self.page("index.html")
         elif p in ("/settings", "/settings.html"):
             self.page("settings.html")
+        elif p == "/favicon.ico" or p.startswith("/static/"):
+            name = "favicon.ico" if p == "/favicon.ico" else os.path.basename(p)
+            f = f"{HERE}/static/{name}"
+            if re.fullmatch(r"[a-z0-9-]+\.(png|ico)", name) and os.path.exists(f):
+                self.send(200, open(f, "rb").read(), "image/x-icon" if name.endswith(".ico") else "image/png")
+            else:
+                self.send(404, b"not found", "text/plain")
         elif p == "/healthz":
             self.send(200, b"ok", "text/plain")
         else:
