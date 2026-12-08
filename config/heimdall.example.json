@@ -8,6 +8,10 @@
   "areas": {"door": [0.25, 0.24, 0.78, 0.79], "parking": [0.24, 0.24, 0.79, 0.84], "spots": ["left", "right"]},
   "detection": {"fps": 5, "people": true, "cats": true, "dogs": true, "person_threshold": 0.45, "vehicle_threshold": 0.3,
                 "person_cooldown": 60, "pet_cooldown": 90, "departure_window": 30, "min_frames": 3},
+  "pets": [
+    {"name": "Whiskers", "species": "cat", "white_markings": false},
+    {"name": "Socks", "species": "cat", "white_markings": true}
+  ],
   "faces": {"enabled": false, "qdrant_url": "http://qdrant.qdrant.svc:6333", "collection": "face_embeddings", "threshold": 0.40,
             "min_face_px": 36, "aliases": {}},
   "summary": {"llm_url": "", "model": ""},

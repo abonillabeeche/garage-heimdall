@@ -45,7 +45,7 @@
   <div class="row"><label>Site name<input id="site_name"></label><label>Timezone (IANA)<input id="site_tz" placeholder="America/New_York"></label></div></section>
 
  <section class="card"><h2>Vehicles</h2>
-  <p class="help">One row per household vehicle. <b>Plate</b> is matched even when one character is misread (O/0/Q/D, 1/I …), and a unique half of the plate is enough at night.
+  <p class="help">One row per household vehicle. <b>Plate</b> is matched even when one character is misread, missing or extra (O/0/Q/D, 1/I, a state logo read as a letter …), and a unique half of the plate is enough at night.
    Vehicles that <b>park nose-in</b> (rear plate not visible to the camera, or no plate) are identified by appearance and their usual spot. Only one nose-in vehicle without a plate can be told apart reliably.</p>
   <table><thead><tr><th>Nickname</th><th>Year</th><th>Make</th><th>Model</th><th>Plate</th><th>Parks</th><th>Usual spot</th><th>Color</th><th></th></tr></thead><tbody id="vrows"></tbody></table>
   <div style="margin-top:10px"><button class="ghost" onclick="addVehicle()">+ Add vehicle</button></div></section>
@@ -71,6 +71,10 @@
    <label>Frames before a sighting<input type="number" id="d_minf" min="1" max="20"></label>
    <label>Departure window (s)<input type="number" id="d_dep" min="10" max="600"></label></div>
   <p class="muted">Departure window: a vehicle that was home and is not seen during this long before the door closes is logged as left.</p></section>
+
+ <section class="card"><h2>Pets</h2><p class="help">Optional. Your pets, so a sighting can say who it probably was. Naming is a best guess from colour frames only (not infrared): with two pets of one species, one with white markings (face, paws, chest) and one without, the white-fur share of the box decides. If only cats (or only dogs) are ticked under Detection, a “dog” is read as a cat and the other way round. Objects that are read as a pet but never move (a fan, a bag) are ignored automatically after a minute, or right away with “Not a pet” on the dashboard.</p>
+  <table><thead><tr><th>Name</th><th>Species</th><th>White markings</th><th></th></tr></thead><tbody id="prows"></tbody></table>
+  <div style="margin-top:10px"><button class="ghost" onclick="prow({species:'cat'})">+ Add pet</button></div></section>
 
  <section class="card"><h2>Face recognition</h2><p class="help">Optional. Matches faces against a Qdrant collection of SFace (128-D) embeddings with a <code>name</code> payload, for example the faces a Reachy Mini robot has enrolled. Nothing is enrolled from here.</p>
   <div class="row"><label class="chk"><input type="checkbox" id="f_on"> Enabled</label>
@@ -113,6 +117,15 @@ function vrow(v = {}){
   tr.dataset.id = v.id || '';
   $('vrows').appendChild(tr);
 }
+function prow(p){
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td><input class="p-name" value="${(p.name || '').replace(/"/g, '&quot;')}" placeholder="Fauna"></td>
+    <td><select class="p-sp"><option value="cat">cat</option><option value="dog">dog</option></select></td>
+    <td><label class="chk"><input type="checkbox" class="p-white" ${p.white_markings ? 'checked' : ''}> white face / paws</label></td>
+    <td><button class="ghost" onclick="this.closest('tr').remove()">✕</button></td>`;
+  tr.querySelector('.p-sp').value = p.species || 'cat';
+  $('prows').appendChild(tr);
+}
 function addVehicle(){ vrow({parks: 'back-in'}); }
 function fill(d){
   S = d.settings; KINDS = d.event_kinds;
@@ -125,6 +138,7 @@ function fill(d){
   $('d_people').checked = D.people; $('d_cats').checked = D.cats; $('d_dogs').checked = D.dogs;
   $('d_fps').value = D.fps; $('d_pth').value = D.person_threshold; $('d_vth').value = D.vehicle_threshold; $('d_pcd').value = D.person_cooldown;
   $('d_petcd').value = D.pet_cooldown; $('d_minf').value = D.min_frames; $('d_dep').value = D.departure_window;
+  $('prows').innerHTML = ''; (S.pets || []).forEach(prow);
   const F = S.faces;
   $('f_on').checked = F.enabled; $('f_url').value = F.qdrant_url || ''; $('f_col').value = F.collection; $('f_th').value = F.threshold; $('f_min').value = F.min_face_px;
   $('f_alias').value = Object.entries(F.aliases || {}).map(([a, b]) => `${a} = ${b}`).join('\n');
@@ -150,6 +164,8 @@ function collect(){
     detection: {fps: num('d_fps'), people: $('d_people').checked, cats: $('d_cats').checked, dogs: $('d_dogs').checked,
       person_threshold: num('d_pth'), vehicle_threshold: num('d_vth'), person_cooldown: num('d_pcd'), pet_cooldown: num('d_petcd'),
       departure_window: num('d_dep'), min_frames: num('d_minf')},
+    pets: [...$('prows').querySelectorAll('tr')].map(tr => ({name: tr.querySelector('.p-name').value.trim(),
+      species: tr.querySelector('.p-sp').value, white_markings: tr.querySelector('.p-white').checked})).filter(p => p.name),
     faces: {enabled: $('f_on').checked, qdrant_url: $('f_url').value.trim(), collection: $('f_col').value.trim() || 'face_embeddings',
       threshold: num('f_th'), min_face_px: num('f_min'), aliases, refresh_seconds: S.faces.refresh_seconds || 120},
     summary: {llm_url: $('s_url').value.trim(), model: $('s_model').value.trim()},

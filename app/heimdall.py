@@ -25,7 +25,20 @@ import cv2
 import numpy as np
 import torch
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
-from rapidocr_onnxruntime import RapidOCR
+import onnxruntime as ort
+
+OCR_THREADS = int(os.environ.get("OCR_THREADS", "4"))
+_SessionOptions = ort.SessionOptions
+
+
+def _capped_session_options():   # RapidOCR has no thread setting; onnxruntime would otherwise use every core
+    o = _SessionOptions()
+    o.intra_op_num_threads, o.inter_op_num_threads = OCR_THREADS, 1
+    return o
+
+
+ort.SessionOptions = _capped_session_options
+from rapidocr_onnxruntime import RapidOCR  # noqa: E402  (must come after the patch)
 from transformers import AutoImageProcessor, AutoModelForObjectDetection
 
 VERSION = "0.1.0"
@@ -47,6 +60,7 @@ DEFAULTS = {
                   "person_cooldown": 60, "pet_cooldown": 90, "departure_window": 30, "min_frames": 3},
     "faces": {"enabled": bool(os.environ.get("QDRANT_URL")), "qdrant_url": os.environ.get("QDRANT_URL", ""),
               "collection": "face_embeddings", "threshold": 0.40, "min_face_px": 36, "aliases": {}, "refresh_seconds": 120},
+    "pets": [],   # [{"name": "Fauna", "species": "cat", "white_markings": false}, ...] for best-effort naming in colour frames
     "summary": {"llm_url": os.environ.get("LLM_URL", ""), "model": os.environ.get("LLM_MODEL", "")},
     "notifications": {"webhook_url": "", "events": ["arrival", "departure", "face"], "public_url": ""},
     "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500},
@@ -105,6 +119,9 @@ def validate(s):
                       ("pet_cooldown", 5, 3600), ("departure_window", 10, 600), ("min_frames", 1, 20)):
         if not isinstance(d.get(k), (int, float)) or not lo <= d[k] <= hi:
             err.append(f"detection.{k} must be between {lo} and {hi}")
+    if not isinstance(s.get("pets"), list) or any(not isinstance(p, dict) or not str(p.get("name", "")).strip() or p.get("species") not in ("cat", "dog")
+                                                  for p in s.get("pets", [])):
+        err.append("pets must be a list of {name, species: cat|dog, white_markings: true|false}")
     if not 0.2 <= float(s["faces"].get("threshold", 0)) <= 0.9:
         err.append("faces.threshold must be between 0.2 and 0.9")
     try:
@@ -213,11 +230,11 @@ def fmt(sec):
 
 # ---------------------------------------------------------------- persistent state
 STATE_F = f"{DATA}/state.json"
-st = {"door": {"open": None, "since": None}, "cycles": [], "events": [], "sightings": [], "nid": 0, "people_seen": {}, "vehicles": {}}
+st = {"door": {"open": None, "since": None}, "cycles": [], "events": [], "sightings": [], "nid": 0, "people_seen": {}, "vehicles": {}, "static_pets": []}
 if os.path.exists(STATE_F):
     try:
         old = json.load(open(STATE_F))
-        for k in ("door", "cycles", "events", "sightings", "nid", "people_seen", "vehicles"):
+        for k in ("door", "cycles", "events", "sightings", "nid", "people_seen", "vehicles", "static_pets"):
             st[k] = old.get(k, st[k])
     except Exception as e:
         print("state load failed:", e, flush=True)
@@ -384,14 +401,25 @@ def detect(frame):
     return [(model.config.id2label[int(l)], b.tolist(), float(s)) for b, l, s in zip(res["boxes"].cpu(), res["labels"].cpu(), res["scores"].cpu())]
 
 
+def edit1(a, b):
+    """True when a and b differ by at most one substitution, insertion or deletion."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) <= 1
+    if len(a) > len(b):
+        a, b = b, a
+    return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
+
+
 def match_plate(text):
-    """(vehicle id or None, 'full' | 'partial') for OCR text from one plate."""
+    """(vehicle id or None, 'full' | 'partial') for OCR text from one plate. One wrong, missing or extra
+    character is tolerated: the state logo in the middle of a plate often reads as a letter."""
     s = canon(text)
     for cp, vid in REG.items():
         n = len(cp)
-        for i in range(max(1, len(s) - n + 1)):
-            w = s[i:i + n]
-            if len(w) == n and sum(a != b for a, b in zip(w, cp)) <= 1:
+        for m in (n, n + 1, n - 1):
+            if any(edit1(s[i:i + m], cp) for i in range(max(1, len(s) - m + 1)) if len(s[i:i + m]) == m):
                 return vid, "full"
     hits = {FRAG[s[i:i + 3]] for i in range(len(s) - 2) if s[i:i + 3] in FRAG}
     return (hits.pop(), "partial") if len(hits) == 1 else (None, None)
@@ -422,10 +450,47 @@ def ocr_pass(frame):
                       else (x[0] if isinstance(x, (list, tuple)) and isinstance(x[0], str) else "") for x in (r or []))
         vid, how = match_plate(txt) if txt else (None, None)
         items.append({"box": (cx1 + x0, cy1 + y0, cx2 + x0, cy2 + y0), "text": txt, "vid": vid, "how": how})
+    items += vehicle_ocr(frame, items)
     return items
 
 
-plates = {"items": [], "t": 0.0, "n": 0}
+CLAHE = cv2.createCLAHE(3.0, (8, 8))
+
+
+def vehicle_ocr(frame, found):
+    """Read the lower part of each vehicle box on its own, contrast-boosted. The scene-wide pass shrinks the whole
+    parking area to the text detector's input size, which loses small or far plates (a truck parked on the driveway)."""
+    out = []
+    if time.time() - plates["veh_t"] < VEH_OCR_INTERVAL:
+        return out
+    plates["veh_t"] = time.time()
+    for b in list(live.get("vboxes_need", [])):
+        if any(i["vid"] and inside(i["box"], b) for i in found):
+            continue   # this vehicle's plate was already read
+        x1, x2 = int(max(0, b[0])), int(min(frame.shape[1], b[2]))
+        y1, y2 = int(b[1] + 0.35 * (b[3] - b[1])), int(min(frame.shape[0], b[3] + 0.05 * (b[3] - b[1])))
+        crop = frame[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+        k = max(1.0, 640 / crop.shape[1])
+        if k > 1:
+            crop = cv2.resize(crop, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = CLAHE.apply(lab[:, :, 0])
+        res, _ = ocr(cv2.cvtColor(lab, cv2.COLOR_LAB2BGR))
+        for pts, txt, sc in (res or []):
+            if len(canon(txt)) < 3:
+                continue
+            pts = np.array(pts, np.float32) / k
+            bx1, by1 = pts.min(0); bx2, by2 = pts.max(0)
+            vid, how = match_plate(txt)
+            out.append({"box": (x1 + bx1, y1 + by1, x1 + bx2, y1 + by2), "text": txt, "vid": vid, "how": how})
+    return out
+
+
+plates = {"items": [], "t": 0.0, "n": 0, "veh_t": 0.0}
+OCR_INTERVAL = float(os.environ.get("OCR_INTERVAL", "0.7"))      # seconds between OCR passes while the door is open
+VEH_OCR_INTERVAL = float(os.environ.get("VEH_OCR_INTERVAL", "3"))   # seconds between per-vehicle passes
 
 
 def ocr_worker():
@@ -433,11 +498,13 @@ def ocr_worker():
         raw = live.get("raw")
         if raw is None or not st["door"]["open"] or not VEH:
             time.sleep(0.5); continue
+        t0 = time.time()
         try:
             items = ocr_pass(raw)
             plates.update(items=items, t=now()); plates["n"] += 1
         except Exception as e:
             print("ocr error:", repr(e), flush=True); time.sleep(1)
+        time.sleep(max(OCR_INTERVAL - (time.time() - t0), 0.05))   # pace the loop: plates don't change faster than this
 
 
 def in_poly(poly, frame, pt):
@@ -545,6 +612,61 @@ def settle_cycle(t, frame, window=None):
 
 
 COL = {"person": (255, 170, 60), "cat": (230, 120, 255), "dog": (230, 120, 255)}
+pet_watch = []      # candidate pet boxes that may be furniture: box, first, last, n
+STATIC_SECONDS = int(os.environ.get("STATIC_PET_SECONDS", "45"))
+PERSON_STATIC_SECONDS = int(os.environ.get("STATIC_PERSON_SECONDS", "120"))
+STATIC_TTL = 6 * 3600   # auto-learned object spots expire; ones marked with "Not a pet" are kept
+
+
+def pet_filter(dets, t):
+    """Drop pet/person boxes on objects that never move (a white fan read as a cat, a seat headrest read as a person).
+    A box that keeps coming back to the same place (15+ hits over STATIC_SECONDS, gaps up to 2 min) is remembered as an object; it can also be marked by hand (POST /api/pets/ignore)."""
+    static = st.setdefault("static_pets", [])
+    static[:] = [x for x in static if x.get("how") != "auto" or t - x.get("t", 0) < STATIC_TTL]   # a napping cat isn't furniture forever
+    keep, ignored = [], []
+    for d in dets:
+        lab, b, sc = d
+        if any(iou(b, x["box"]) > 0.5 for x in static):
+            ignored.append(d); continue
+        person = lab == "person"   # people stand still too: a person box must be near pixel-identical for longer
+        need_s, need_iou = (PERSON_STATIC_SECONDS, 0.85) if person else (STATIC_SECONDS, 0.75)
+        c = next((c for c in pet_watch if c["person"] == person and iou(c["box"], b) > need_iou), None)
+        if c is None:
+            pet_watch.append({"box": b, "first": t, "last": t, "n": 1, "person": person})
+        else:
+            c.update(last=t, n=c["n"] + 1)
+            if t - c["first"] >= need_s and c["n"] >= 15:   # detections flicker: count hits, not consecutive frames
+                with slock:
+                    static.append({"box": [round(v) for v in c["box"]], "since": ts(t, day=True), "t": t, "label": lab, "how": "auto"})
+                pet_watch.remove(c)
+                print(f"{lab} box at {[round(v) for v in b]} has not moved for {need_s}s: ignored as an object", flush=True)
+                ignored.append(d); continue
+        keep.append(d)
+    pet_watch[:] = [c for c in pet_watch if t - c["last"] < 120]   # an object is only detected now and then
+    return keep, ignored
+
+
+def pet_name(frame, box, species):
+    """Best-effort name from the household pets list: only in colour frames, only when one pet of the species has white
+    markings and one hasn't. Returns (name or None, white-fur ratio)."""
+    pets = [p for p in S.get("pets", []) if p.get("species") == species]
+    if not pets:
+        return None, 0.0
+    x1, y1, x2, y2 = [int(v) for v in box]
+    c = frame[max(0, y1):y2, max(0, x1):x2]
+    if c.size == 0 or min(c.shape[:2]) < 40:
+        return None, 0.0
+    if np.abs(c[::4, ::4, 0].astype(int) - c[::4, ::4, 2].astype(int)).mean() < 3:
+        return None, 0.0   # infrared: no colour to go by
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    white = float(((hsv[:, :, 2] > 170) & (hsv[:, :, 1] < 45)).mean())
+    if len(pets) == 1:
+        return pets[0]["name"], white
+    marked = [p for p in pets if p.get("white_markings")]
+    plain = [p for p in pets if not p.get("white_markings")]
+    if len(marked) == 1 and len(plain) == 1:
+        return (marked[0] if white >= float(os.environ.get("PET_WHITE_RATIO", "0.12")) else plain[0])["name"], white
+    return None, white
 
 
 def merge(boxes, drop_containers=False):
@@ -676,7 +798,14 @@ def step(frame):
     counts = collections.Counter()
     kinds = {"person"} if D["people"] else set()
     kinds |= ({"cat"} if D["cats"] else set()) | ({"dog"} if D["dogs"] else set())
+    if D["cats"] != D["dogs"]:   # one species at home: the detector mixes cats and dogs up, so read either as that species
+        only = "cat" if D["cats"] else "dog"
+        dets = [(only if l in ("cat", "dog") else l, b, s) for l, b, s in dets]
     pp_dets = merge([(l, b, s) for l, b, s in dets if l in kinds and s >= D["person_threshold"]])  # one label per object
+    pp_dets, ignored = pet_filter(pp_dets, t)
+    live["pets_now"] = [b for l, b, _ in pp_dets]
+    for lab, b, sc in ignored:
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), (120, 120, 120), 2)
     for lab, b, sc in pp_dets:   # people and pets: anywhere in the frame, door open or closed
         counts[lab] += 1
         cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), COL[lab], 4)
@@ -690,13 +819,17 @@ def step(frame):
         if t - last_sight[lab] > (D["pet_cooldown"] if kind == "pet" else D["person_cooldown"]):
             box = max((b for l, b, s in pp_dets if l == lab), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
             sid = snapshot(frame, box)
+            pname, white = pet_name(frame, box, lab) if kind == "pet" and n == 1 else (None, 0.0)
+            if kind == "pet":
+                print(f"pet seen: {lab} name={pname or '-'} white={white:.3f} box={[round(v) for v in box]}", flush=True)
             with slock:
                 st["sightings"].insert(0, {"id": sid, "kind": lab, "count": n, "time": ts(t, day=True), "t": t,
-                                           "door": "open" if is_open else "closed"})
+                                           "door": "open" if is_open else "closed", "box": [round(v) for v in box]} | ({"name": pname, "guess": True} if pname else {}))
                 del st["sightings"][120:]
             c_seen.labels(lab).inc()
             what = {"person": "Person", "cat": "Cat", "dog": "Dog"}[lab] + ("s" if n > 1 else "")
-            event(kind, f"{n if n > 1 else ''} {what} seen".strip() + (" in the garage" if not is_open else ""), snap=sid)
+            event(kind, f"{n if n > 1 else ''} {what} seen".strip() + (f" (probably {pname})" if pname else "")
+                  + (" in the garage" if not is_open else ""), snap=sid, **({"pet": pname} if pname else {}))
         last_sight[lab] = t
     if counts.get("person") and len(faces["embs"]):
         try:
@@ -723,7 +856,7 @@ def step(frame):
         if fresh_ocr > tr["ocr_t"] and fresh_ocr > t - 2:
             tr["ocr_t"] = fresh_ocr; tr["ocr_passes"] += 1
             mine = [i for i in plates["items"] if inside(i["box"], b)]
-            if mine:
+            if any(len(canon(i["text"])) >= 3 for i in mine):   # plate-like text, not a stray glyph
                 tr["text_seen"] += 1
             for i in mine:
                 if i["vid"]:
@@ -754,6 +887,7 @@ def step(frame):
         cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[0]) + 30 + 25 * len(tag), int(b[1]) + 54), col, -1)
         cv2.putText(out, tag, (int(b[0]) + 12, int(b[1]) + 40), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (255, 255, 255), 3)
     tracks[:] = [x for x in tracks if t - x.get("last", t) < 6]
+    live["vboxes_need"] = [x["box"] for x in tracks if x.get("last") == t and x.get("how") != "plate"]   # still to be read
     cy = st["cycles"][0] if st["cycles"] else None
     if is_open and cy and cy["closed"] is None and t - cy["opened"] > 180 and t - cy.get("settled", 0) > 60:
         settle_cycle(t, frame, window=max(90, D["departure_window"])); cy["settled"] = t   # door left open
@@ -990,12 +1124,38 @@ class H(BaseHTTPRequestHandler):
                 self.jsend(200, {"ok": True, "capture": capture((self.body() or {}).get("note", ""))})
             except (RuntimeError, json.JSONDecodeError) as e:
                 self.jsend(503, {"ok": False, "error": str(e)})
+        elif p == "/api/captures/note":
+            b = self.body() or {}
+            cid, f = str(b.get("id", "")), None
+            if re.fullmatch(r"[0-9-]+", cid) and os.path.exists(f := f"{CAP_DIR}/{cid}.json"):
+                meta = json.load(open(f)); meta["note"] = str(b.get("note", ""))[:500]
+                json.dump(meta, open(f, "w"), indent=2)
+                with slock:
+                    for e in st["events"]:
+                        if e.get("capture") == cid:
+                            e["text"] = f"Frame captured: {meta['note']}" if meta["note"] else "Frame captured"
+                self.jsend(200, {"ok": True, "capture": meta})
+            else:
+                self.jsend(404, {"ok": False, "error": "no such capture"})
         elif p == "/api/captures/delete":
             cid = str((self.body() or {}).get("id", ""))
             if not re.fullmatch(r"[0-9-]+", cid):
                 return self.jsend(400, {"ok": False, "error": "bad id"})
             for f in glob.glob(f"{CAP_DIR}/{cid}.*") + glob.glob(f"{CAP_DIR}/{cid}-raw.jpg"):
                 os.remove(f)
+            self.jsend(200, {"ok": True})
+        elif p == "/api/pets/ignore":
+            b = (self.body() or {}).get("box")
+            boxes = [b] if isinstance(b, list) and len(b) == 4 else list(live.get("pets_now", []))
+            with slock:
+                for bx in boxes:
+                    st.setdefault("static_pets", []).append({"box": [round(float(v)) for v in bx], "since": ts(now(), day=True), "how": "manual"})
+            save()
+            self.jsend(200, {"ok": True, "ignored": len(boxes), "static_pets": st["static_pets"]})
+        elif p == "/api/pets/clear":
+            with slock:
+                st["static_pets"] = []
+            save()
             self.jsend(200, {"ok": True})
         elif p == "/api/faces/reload":
             load_faces()

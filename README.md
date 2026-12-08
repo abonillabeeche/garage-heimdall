@@ -28,10 +28,10 @@ Everything runs locally: video, plates and faces never leave the box. It has a d
 | What | How |
 |---|---|
 | Door state | The door area is compared with labelled reference frames (edge-map similarity), with ~2.5 s of hysteresis. Dark frames (lights going off, the camera switching to infrared) count as "uncertain". Closed references are learned automatically; **open references only come from the calibration buttons**, because an open door can look like anything. |
-| Vehicles | Only while the door is open: RT-DETR finds vehicle boxes in the parking area (class-agnostic, since big EVs flip between car, truck and bus). A background loop finds text boxes, zooms in and runs OCR. A read matches a vehicle if the whole plate is right except one character (O/0/Q/D, 1/I, 8/B …), or a 3-character half is unique among your plates. It must be read on at least 2 frames. |
-| Nose-in vehicles | A vehicle whose plate the camera can't see is identified by appearance: in view for 6+ s, 10+ OCR passes, and **no text at all** on it. An unreadable plate still shows up as text, so a back-in vehicle at night isn't mistaken for it. Its usual spot breaks ties. |
+| Vehicles | Only while the door is open: RT-DETR finds vehicle boxes in the parking area (class-agnostic, since big EVs flip between car, truck and bus). A background loop finds text boxes in the whole parking area, zooms in and runs OCR; vehicles still without a plate read get a second pass on their own crop with a contrast boost (CLAHE), which catches small or far plates such as a truck parked out on the driveway. A read matches a vehicle if the whole plate is right except one wrong, missing or extra character (O/0/Q/D, 1/I, 8/B, a state logo read as a letter …), or a 3-character half is unique among your plates. It must be read on at least 2 frames. |
+| Nose-in vehicles | A vehicle whose plate the camera can't see is identified by appearance: in view for 6+ s, 10+ OCR passes, and no plate-like text (3+ letters/digits) on it. An unreadable plate still shows up as text, so a back-in vehicle at night isn't mistaken for it. Its usual spot breaks ties. |
 | Home / away | Settled per door cycle. A vehicle seen while the door is open is home. When the door closes, a home vehicle not seen in the last *departure window* seconds has left, unless something still occupies its spot. No away decisions are made during a cycle where the door still looked closed. |
-| People and pets | Person, cat and dog boxes anywhere in the frame. One label per object, at least *N* consecutive frames, and a cooldown per kind. |
+| People and pets | Person, cat and dog boxes anywhere in the frame. One label per object, at least *N* consecutive frames, and a cooldown per kind. With only cats (or only dogs) enabled, the detector's cat/dog mix-ups are read as your species. A pet box that keeps coming back to the exact same place (a fan, a bag: 15+ detections over 45 s, `STATIC_PET_SECONDS`, gaps of up to 2 minutes allowed since the detector flickers) is ignored as an object for 6 hours, so a napping cat isn't ignored for good. The same goes for a person box that stays near pixel-identical for 120 s (`STATIC_PERSON_SECONDS`), such as a seat headrest; a real person standing still moves enough not to trigger it. **Not a person/pet** on the dashboard ignores a spot at once and permanently. Pets listed under `pets` get a best-guess name in colour frames from their white markings. |
 | Faces | YuNet finds the face in the upper part of a person box, SFace embeds it, and cosine similarity against the Qdrant vectors gives a match. A name needs 2 matching frames in one visit. |
 
 More detail: [docs/architecture.md](docs/architecture.md).
@@ -133,6 +133,7 @@ Settings come from three layers, each overriding the previous one:
 | `site` | `name`, `timezone` | header title, IANA timezone for all timestamps |
 | `vehicles[]` | `nickname`, `year`, `make`, `model`, `plate`, `parks` (`back-in`/`nose-in`), `spot`, `color` | the household vehicles; `plate` may be `null` |
 | `areas` | `door`, `parking` (`[x1,y1,x2,y2]` fractions of the frame), `spots` (names, left to right) | where to look |
+| `pets[]` | `name`, `species` (`cat`/`dog`), `white_markings` (`true`/`false`) | optional; names a pet sighting ("Cat seen (probably Whiskers)") in colour frames when one pet of a species has white markings and one hasn't. The white-fur share threshold is `PET_WHITE_RATIO` (0.12) |
 | `detection` | `fps`, `people`, `cats`, `dogs`, `person_threshold`, `vehicle_threshold`, `person_cooldown`, `pet_cooldown`, `min_frames`, `departure_window` | sensitivity and timing |
 | `faces` | `enabled`, `qdrant_url`, `collection`, `threshold` (cosine, default 0.40), `min_face_px`, `aliases` (`{"enrolled": "shown"}`), `refresh_seconds` | face recognition |
 | `summary` | `llm_url` (…/v1), `model` | daily summary |
@@ -150,10 +151,14 @@ Settings come from three layers, each overriding the previous one:
 | `MODEL_PATH`, `FACE_MODELS` | `/models/…` | model locations (baked into the image) |
 | `DOOR_VOTES` | `12` | frames that must agree before the door state flips |
 | `NOPLATE_FRAMES`, `NOPLATE_OCR` | `30`, `10` | evidence needed to name a nose-in vehicle |
+| `STATIC_PET_SECONDS`, `STATIC_PERSON_SECONDS` | `45`, `120` | a pet / person box that stays put this long is ignored as an object (for 6 h) |
+| `PET_WHITE_RATIO` | `0.12` | white-fur share above which a pet is the one with white markings |
+| `OCR_THREADS` | `4` | CPU threads for plate OCR (onnxruntime would otherwise take every core) |
+| `OCR_INTERVAL`, `VEH_OCR_INTERVAL` | `0.7`, `3` | seconds between plate OCR passes, and between per-vehicle passes, while the door is open |
 
 ## Captured frames
 
-Press **📸 Capture frame!** on the live view (or `POST /api/capture`) to keep a frame for later: a missed plate, a wrong door state, a new pet. Each capture is stored in `DATA_DIR/captures/` as three files named after the local time, e.g. `20261207-220132`:
+Press **📸 Capture frame!** on the live view (or `POST /api/capture`) to keep a frame for later. The frame is grabbed the moment you click; the note prompt comes after, so a cat walking away isn't missed. Use it for a missed plate, a wrong door state, a new pet. Each capture is stored in `DATA_DIR/captures/` as three files named after the local time, e.g. `20261207-220132`:
 
 - `<id>-raw.jpg`: the full-resolution camera frame (2304×1296 on a Tapo C210), useful for re-running OCR or detection offline;
 - `<id>.jpg`: the annotated 1280×720 view as the dashboard showed it;
@@ -163,13 +168,14 @@ The dashboard lists them under **Captured frames** with links to the full image 
 
 ## Web UI and API
 
-- `/`: the dashboard (live view, door, vehicles, summary, door cycles, people & pets, events).
+- `/`: the dashboard (live view, door, vehicles, summary, door cycles, people & pets, events, captured frames). Click any thumbnail to zoom; Esc or a click closes it.
 - `/settings`: the settings page.
 - `GET /api/stats`: everything the dashboard shows, as JSON.
 - `GET/POST /api/settings`, `POST /api/settings/reset`: read or save settings (validated; errors come back as `400` with a message).
 - `POST /api/door/open|closed`: label the current frame. It's refused when the frame clearly shows the opposite; add `?force=1` to override.
 - `POST /api/faces/reload`, `POST /api/summary`, `POST /api/webhook/test`.
-- `POST /api/capture` with `{"note": "..."}`: save the current frame. `GET /api/captures` lists them (newest first, with metadata); `POST /api/captures/delete` with `{"id": "..."}` removes one.
+- `POST /api/capture` with `{"note": "..."}`: save the current frame. `GET /api/captures` lists them (newest first, with metadata); `POST /api/captures/note` with `{"id", "note"}` sets the note; `POST /api/captures/delete` with `{"id": "..."}` removes one.
+- `POST /api/pets/ignore` (optionally `{"box": [x1, y1, x2, y2]}` in full-resolution pixels): ignore the person and pet boxes on the live view now, as objects. `POST /api/pets/clear` forgets all ignored spots.
 - `GET /captures/<id>-raw.jpg` (full resolution), `GET /captures/<id>.jpg` (annotated view), `GET /captures/<id>.json` (metadata).
 - `GET /frame.jpg` (annotated, 1280×720), `GET /raw.jpg` (full resolution), `GET /snap/<id>.jpg`, `GET /api/plates` (latest OCR pass), `GET /healthz`.
 
@@ -193,7 +199,7 @@ Measured over 60 s on the reference box (AMD Ryzen AI Max+ 395, Radeon 8060S, 12
 
 | Resource | Usage | Notes |
 |---|---|---|
-| CPU | **~0.4 cores** (of 32) | decoding, OCR (ONNX Runtime on CPU), face embeddings |
+| CPU | **~0.4 cores** door closed, **~0.85 cores** door open (of 32) | decoding and face embeddings; plate OCR (ONNX Runtime on CPU, capped at `OCR_THREADS`) runs only while the door is open |
 | RAM | **~3.5–4.3 GiB** | PyTorch/ROCm runtime + models; steady, no growth over hours |
 | GPU | **~6 % busy** | RT-DETR v2 R18, ~28 ms per frame |
 | Network in | **~1.4 Mbit/s** (~15 GB/day) | the camera's RTSP stream (VBR: ~1.1 Mbit/s for a static night scene, more with daytime motion) |

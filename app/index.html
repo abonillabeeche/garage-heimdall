@@ -27,7 +27,7 @@
  .pill{background:rgba(6,32,27,.78);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:14px}
  .rec{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff4d4d;margin-right:6px;animation:blink 1.4s infinite}
  @keyframes blink{50%{opacity:.25}}
- .capbtn{position:absolute;right:14px;bottom:14px;background:rgba(48,186,120,.92);color:#06201b;font-weight:800;border-radius:999px;padding:8px 16px;font-size:15px;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+ .capbtn{position:absolute;right:14px;bottom:62px;background:rgba(48,186,120,.92);color:#06201b;font-weight:800;border-radius:999px;padding:8px 16px;font-size:15px;box-shadow:0 4px 14px rgba(0,0,0,.35)}
  .capbtn:active{transform:scale(.97)}
  .flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .35s}
  .caps{padding:0 26px 22px}
@@ -76,6 +76,10 @@
  .chip.arr{border-color:rgba(48,186,120,.6);color:var(--green)}.chip.dep{border-color:rgba(255,198,92,.6);color:var(--amber)}
  .arrow{color:var(--mut)}
  /* sightings */
+ .lbx{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;flex-direction:column;gap:10px}
+ .lbx img{max-width:94vw;max-height:86vh;border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.6)}
+ .lbx .t{color:#dfe;font-size:15px}
+ .zoom{cursor:zoom-in}
  .gal{display:grid;grid-template-columns:1fr 1fr;gap:10px}
  .sg{position:relative;border-radius:9px;overflow:hidden;border:1px solid var(--line)}
  .sg img{width:100%;display:block;aspect-ratio:16/9;object-fit:cover}
@@ -107,6 +111,7 @@
  <span class="badge">GPU <b id="device">-</b></span><span class="badge">Camera <b id="cam">-</b></span></div>
  <div id="clock"><div class="t" id="time"></div><div class="d" id="date"></div></div><a class="gear" href="/settings" title="Settings">⚙ Settings</a></header>
 <main>
+ <div class="lbx" id="lbx" onclick="this.style.display='none'"><img id="lbximg"><div class="t" id="lbxt"></div></div>
  <div class="card live"><img id="live" alt="garage camera">
   <div class="hud"><span class="pill"><span class="rec"></span>LIVE · Tapo C210</span><span class="pill" id="perf"></span></div>
   <div class="counts" id="counts"></div>
@@ -123,7 +128,7 @@
 </main>
 <section class="low">
  <div class="card"><h3>Door cycles <span class="r muted">who was home when it opened → when it closed</span></h3><div id="cycles" class="scroll"></div></div>
- <div class="card"><h3>People &amp; pets <span class="r muted" id="ppsrc"></span></h3><div class="known" id="known"></div><div class="muted" style="margin:-4px 0 10px"><span id="facecount"></span> <button class="ghost" onclick="reloadFaces()">Refresh faces</button></div><div class="scroll"><div class="gal" id="gal"></div></div></div>
+ <div class="card"><h3>People &amp; pets <span class="r muted" id="ppsrc"></span></h3><div class="known" id="known"></div><div class="muted" style="margin:-4px 0 10px"><span id="facecount"></span> <button class="ghost" onclick="reloadFaces()">Refresh faces</button> <button class="ghost" onclick="notPet()" title="A person or pet box is on an object (a fan, a headrest): ignore that spot from now on">Not a person/pet</button></div><div class="scroll"><div class="gal" id="gal"></div></div></div>
  <div class="card"><h3>Events</h3><div class="ev scroll" id="events"></div></div>
 </section>
 <section class="caps"><div class="card"><h3>Captured frames <span class="r muted">saved full-resolution for review later · <span id="capcount"></span></span></h3>
@@ -133,13 +138,19 @@
 <script>
 const $ = id => document.getElementById(id);
 const ICON = {door:'🚪', arrival:'🟢', departure:'🟠', absent:'⚪', person:'🧍', pet:'🐈', face:'🙂', capture:'📸'};
+function zoom(src, text){ $('lbximg').src = src; $('lbxt').textContent = text || ''; $('lbx').style.display = 'flex'; }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') $('lbx').style.display = 'none'; });
 async function captureFrame(){
-  const note = prompt('Capture this frame. Optional note (what should we look at later?):', '');
-  if (note === null) return;
+  // grab the frame the moment the button is pressed; the note is added afterwards
   const f = $('flash'); f.style.transition = 'none'; f.style.opacity = .8; requestAnimationFrame(() => { f.style.transition = 'opacity .5s'; f.style.opacity = 0; });
-  const d = await (await fetch('/api/capture', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({note})})).json();
-  if (!d.ok) alert('Not captured: ' + d.error);
+  const d = await (await fetch('/api/capture', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})).json();
+  if (!d.ok){ alert('Not captured: ' + d.error); return; }
   loadCaptures();
+  const note = prompt(`Captured at ${d.capture.time}. Add a note (what should we look at?):`, '');
+  if (note){
+    await fetch('/api/captures/note', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: d.capture.id, note})});
+    loadCaptures();
+  }
 }
 async function delCapture(id){
   if (!confirm('Delete capture ' + id + '?')) return;
@@ -150,7 +161,7 @@ async function loadCaptures(){
   try{
     const d = await (await fetch('/api/captures')).json();
     $('capcount').textContent = d.captures.length + ' saved';
-    $('capgal').innerHTML = d.captures.map(c => `<div class="cap"><img loading="lazy" src="/captures/${c.id}.jpg" onclick="window.open('/captures/${c.id}-raw.jpg')" title="open full resolution">
+    $('capgal').innerHTML = d.captures.map(c => `<div class="cap"><img loading="lazy" src="/captures/${c.id}.jpg" onclick="zoom('/captures/${c.id}.jpg', '${esc(c.time)} · ${esc(c.note)}')" title="zoom">
       <div class="m"><b>${esc(c.time)}</b> <span class="muted">${c.door.open ? 'door open' : (c.door.open === false ? 'door closed' : '')}</span><span class="x" onclick="delCapture('${c.id}')">✕</span>
       <div class="n">${esc(c.note) || '<span class="muted">no note</span>'}</div>
       <a href="/captures/${c.id}-raw.jpg" target="_blank">full-res ${esc(c.resolution)}</a><a href="/captures/${c.id}.json" target="_blank">details</a></div></div>`).join('')
@@ -163,6 +174,11 @@ async function summary(){
   const r = $('summary'); r.style.display = 'block'; r.textContent = 'Writing the summary…';
   try { const d = await (await fetch('/api/summary', {method:'POST'})).json(); r.textContent = d.error ? 'Summary unavailable: ' + d.error : d.text; }
   catch(e){ r.textContent = 'Summary unavailable'; }
+}
+async function notPet(){
+  if (!confirm('Ignore the person/pet box(es) on the live view right now? Use this when an object (fan, headrest, bag) is boxed as a person, cat or dog.')) return;
+  const d = await (await fetch('/api/pets/ignore', {method: 'POST'})).json();
+  alert(d.ignored ? `Ignoring ${d.ignored} spot(s) from now on.` : 'No person or pet box on the live view right now.');
 }
 async function reloadFaces(){
   $('facecount').textContent = 'refreshing…';
@@ -204,7 +220,7 @@ async function tick(){
     $('homecount').textContent = `${home} of ${d.vehicles.length} home`;
     const ck = JSON.stringify(d.cycles);
     if (ck !== lastCyc){ lastCyc = ck;
-      $('cycles').innerHTML = d.cycles.map(c => `<div class="cyc"><img src="/snap/${c.close_snap || c.id}.jpg">
+      $('cycles').innerHTML = d.cycles.map(c => `<div class="cyc"><img class="zoom" src="/snap/${c.close_snap || c.id}.jpg" onclick="zoom(this.src, '')">
         <div><div class="h">${c.opened} → ${c.closed ? c.closed : '<span class="open">open now</span>'} <span class="muted">· ${c.open_for}</span></div>
         <div class="chips"><span class="muted">at open</span>${c.at_open.map(x => `<span class="chip">${esc(x)}</span>`).join('') || '<span class="muted">none</span>'}
           <span class="arrow">→</span><span class="muted">at close</span>${c.at_close ? (c.at_close.map(x => `<span class="chip">${esc(x)}</span>`).join('') || '<span class="muted">none</span>') : '<span class="muted">…</span>'}</div>
@@ -212,8 +228,8 @@ async function tick(){
         || '<div class="muted">No door cycles yet</div>'; }
     const gk = d.sightings.map(s => s.id + (s.name || '')).join(',');
     if (gk !== lastGal){ lastGal = gk;
-      $('gal').innerHTML = d.sightings.map(s => `<div class="sg"><img src="/snap/${s.id}.jpg" loading="lazy">
-        <div class="cap">${s.name ? '<b class="k-name">' + esc(s.name) + '</b>' : '<b class="k-' + s.kind + '">' + (s.count > 1 ? s.count + ' ' : '') + s.kind + (s.count > 1 ? 's' : '') + '</b>'} · ${s.time}</div></div>`).join('')
+      $('gal').innerHTML = d.sightings.map(s => `<div class="sg"><img class="zoom" src="/snap/${s.id}.jpg" loading="lazy" onclick="zoom('/snap/${s.id}.jpg', '${esc(s.name || s.kind)} · ${esc(s.time)}')">
+        <div class="cap">${s.name ? '<b class="k-name">' + esc(s.name) + (s.guess ? '?' : '') + (s.kind !== 'person' ? ' <span class="muted">' + s.kind + '</span>' : '') + '</b>' : '<b class="k-' + s.kind + '">' + (s.count > 1 ? s.count + ' ' : '') + s.kind + (s.count > 1 ? 's' : '') + '</b>'} · ${s.time}</div></div>`).join('')
         || '<div class="muted">Nobody yet. Cats welcome.</div>'; }
     const ek = d.events.length + (d.events[0] ? d.events[0].time + d.events[0].text : '');
     if (ek !== window._ek) { window._ek = ek; $('events').innerHTML = d.events.map(e => `<div><span class="i">${ICON[e.kind] || '•'}</span><span class="t">${e.time}</span><span>${esc(e.text)}</span></div>`).join(''); }
