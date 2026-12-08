@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garage-heimdall
+  labels: {app: garage-heimdall}
+spec:
+  replicas: 1                      # one camera = one instance (most cameras allow a single HD RTSP session)
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: garage-heimdall}}
+  template:
+    metadata:
+      labels: {app: garage-heimdall}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: heimdall
+        image: garage-heimdall:rocm          # set your registry/image here (or with kustomize `images:`)
+        imagePullPolicy: IfNotPresent
+        env:
+        - {name: CAMERA_URL, valueFrom: {secretKeyRef: {name: garage-camera, key: url}}}
+        # Optional defaults; the Settings page can override them:
+        # - {name: LLM_URL, value: "http://llm.example.svc:8080/v1"}
+        # - {name: LLM_MODEL, value: "gpt-oss-120b"}
+        # - {name: QDRANT_URL, value: "http://qdrant.qdrant.svc:6333"}
+        ports: [{containerPort: 8080, name: http}, {containerPort: 9100, name: metrics}]
+        resources:
+          requests: {cpu: "2", memory: 4Gi}
+          limits:
+            memory: 12Gi
+            amd.com/gpu: 1                   # NVIDIA: nvidia.com/gpu: 1   CPU-only: remove this line
+        readinessProbe: {httpGet: {path: /healthz, port: 8080}, initialDelaySeconds: 20, periodSeconds: 10}
+        volumeMounts:
+        - {name: config, mountPath: /config}
+        - {name: data, mountPath: /data}
+      volumes:
+      - name: config
+        configMap: {name: garage-heimdall-config, optional: true}
+      - name: data                           # state, snapshots, door references, saved settings
+        persistentVolumeClaim: {claimName: garage-heimdall-data}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: garage-heimdall-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}

@@ -1,0 +1,11 @@
+# real installs: plates, camera credentials and garage photos stay out of git
+config/*.local.json
+config/heimdall.json
+*.env
+data/
+refs/
+*.jpg
+*.png
+!docs/img/*.png
+__pycache__/
+.venv/

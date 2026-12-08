@@ -1,0 +1,8 @@
+# PyTorch / torchvision are installed separately from the index that matches your accelerator (see Containerfile).
+transformers>=4.50
+rapidocr-onnxruntime>=1.3
+opencv-python-headless>=4.10
+numpy>=1.26
+pillow>=10
+prometheus-client>=0.20
+tzdata

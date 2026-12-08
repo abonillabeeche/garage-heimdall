@@ -1,0 +1,204 @@
+# Garage Heimdall
+
+A garage watcher for a single IP camera, running on your own edge box. It keeps track of:
+
+- **The garage door:** open or closed, when, and for how long.
+- **Vehicles:** which household vehicles are home, identified by **licence plate**, or by appearance for vehicles that park nose-in with no plate in view.
+- **Door cycles:** who was home when the door opened and when it closed, and who arrived or left in between.
+- **People and pets:** person, cat and dog sightings with snapshots. Optional **face recognition** against a Qdrant collection, for example the people a Reachy Mini robot has enrolled.
+- **A daily summary** written by any OpenAI-compatible LLM. Optional.
+- **Webhook notifications** for the events you pick: Home Assistant, ntfy, n8n and so on. Optional.
+
+Everything runs locally: video, plates and faces never leave the box. It has a dark web dashboard, a settings page and Prometheus metrics.
+
+```
+ RTSP camera ──► heimdall.py ──► web UI :8080  (dashboard, settings, snapshots, JSON API)
+ (inside the     │  RT-DETR v2 (GPU)     people / pets / vehicles
+  garage,        │  PP-OCR (RapidOCR)    plate text in the parking area
+  facing the     │  edge-map matching    door open / closed vs. labelled references
+  door)          │  YuNet + SFace        faces ──► Qdrant (optional, read-only)
+                 ├─► LLM (optional)      "Summarize today"
+                 ├─► webhook (optional)  arrival / departure / face / … as JSON
+                 └─► :9100/metrics       Prometheus
+```
+
+## How it works (short)
+
+| What | How |
+|---|---|
+| Door state | The door area is compared with labelled reference frames (edge-map similarity), with ~2.5 s of hysteresis. Dark frames (lights going off, the camera switching to infrared) count as "uncertain". Closed references are learned automatically; **open references only come from the calibration buttons**, because an open door can look like anything. |
+| Vehicles | Only while the door is open: RT-DETR finds vehicle boxes in the parking area (class-agnostic, since big EVs flip between car, truck and bus). A background loop finds text boxes, zooms in and runs OCR. A read matches a vehicle if the whole plate is right except one character (O/0/Q/D, 1/I, 8/B …), or a 3-character half is unique among your plates. It must be read on at least 2 frames. |
+| Nose-in vehicles | A vehicle whose plate the camera can't see is identified by appearance: in view for 6+ s, 10+ OCR passes, and **no text at all** on it. An unreadable plate still shows up as text, so a back-in vehicle at night isn't mistaken for it. Its usual spot breaks ties. |
+| Home / away | Settled per door cycle. A vehicle seen while the door is open is home. When the door closes, a home vehicle not seen in the last *departure window* seconds has left, unless something still occupies its spot. No away decisions are made during a cycle where the door still looked closed. |
+| People and pets | Person, cat and dog boxes anywhere in the frame. One label per object, at least *N* consecutive frames, and a cooldown per kind. |
+| Faces | YuNet finds the face in the upper part of a person box, SFace embeds it, and cosine similarity against the Qdrant vectors gives a match. A name needs 2 matching frames in one visit. |
+
+More detail: [docs/architecture.md](docs/architecture.md).
+
+## Requirements
+
+**Hardware**
+- An edge box with a GPU is recommended. Tested on an **AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S, gfx1151)** with ROCm: RT-DETR takes about 28 ms per frame there, which leaves room for 5 fps plus OCR and faces. NVIDIA CUDA works with the CUDA build. CPU-only works at a lower frame rate.
+- About 8 GB RAM for the container and 5 GB disk for state and snapshots.
+
+**Camera**
+- Any camera with an **RTSP** stream. The main (HD) stream is used for plates. Tested with a **TP-Link Tapo C210** (2304×1296, H.264); see [docs/camera-tapo-c210.md](docs/camera-tapo-c210.md).
+- Mount it **inside the garage looking out through the door**, so that with the door open the vehicles' rear plates (back-in parking) face the camera.
+
+**Software dependencies**
+
+| Component | Version | License | Used for |
+|---|---|---|---|
+| SUSE BCI Python base image | 3.13 | SUSE BCI EULA (freely redistributable) | container base |
+| PyTorch + torchvision | ROCm, CUDA or CPU wheels | BSD-3 | running RT-DETR |
+| 🤗 Transformers | ≥ 4.50 | Apache-2.0 | RT-DETR v2 loader / post-processing |
+| RT-DETR v2 R18 weights (`PekingU/rtdetr_v2_r18vd`) | – | Apache-2.0 | vehicles, people, pets (COCO) |
+| RapidOCR (`rapidocr-onnxruntime`) + PP-OCR models | ≥ 1.3 | Apache-2.0 | plate text detection and recognition |
+| ONNX Runtime | (pulled by RapidOCR) | MIT | OCR inference |
+| OpenCV (`opencv-python-headless`) | ≥ 4.10 (5.x OK) | Apache-2.0 | RTSP decode, image ops, YuNet/SFace runtime |
+| YuNet face detector (OpenCV Zoo) | 2023mar | MIT | face detection |
+| SFace face recogniser (OpenCV Zoo) | 2021dec | Apache-2.0 | 128-D face embeddings |
+| prometheus-client | ≥ 0.20 | Apache-2.0 | `/metrics` |
+| NumPy, Pillow, tzdata | – | BSD / HPND / Apache-2.0 | – |
+
+The models are baked into the image at build time, so the container runs offline.
+
+**Optional services**
+- **Qdrant** (any version with the REST API) holding face embeddings: 128-D cosine vectors with a `name` payload. Only read, never written.
+- **OpenAI-compatible LLM endpoint** (vLLM, llama.cpp server, Ollama, LiteLLM …) for "Summarize today".
+- **Kubernetes** (K3s, RKE2 …) with the AMD or NVIDIA device plugin for GPU scheduling. Podman or Docker alone also works.
+
+## Quick start
+
+### Build the image
+
+```bash
+# AMD ROCm (Strix Halo / gfx1151): use the AMD wheel index for your GPU family
+podman build --build-arg TORCH_INDEX=https://repo.amd.com/rocm/whl/gfx1151/ --build-arg EXTRA_PKGS=gcc-c++ -t garage-heimdall:rocm .
+# NVIDIA
+podman build --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu128 -t garage-heimdall:cuda .
+# CPU
+podman build -t garage-heimdall:cpu .
+```
+
+### Run with Podman
+
+```bash
+mkdir -p ~/heimdall-data
+cp config/heimdall.example.json config/heimdall.json     # edit vehicles, or use the Settings page later
+# AMD GPU shown; for NVIDIA replace the two --device flags with: --device nvidia.com/gpu=all
+podman run -d --name heimdall -p 8080:8080 -p 9100:9100 \
+  --device /dev/kfd --device /dev/dri --group-add keep-groups \
+  -e CAMERA_URL='rtsp://USER:PASS@CAMERA_IP:554/stream1' \
+  -v ~/heimdall-data:/data:Z -v $PWD/config:/config:ro,Z \
+  garage-heimdall:rocm
+```
+
+Open `http://<host>:8080`.
+
+### Run on Kubernetes
+
+```bash
+cp config/heimdall.example.json config/heimdall.json     # your vehicles (git-ignored)
+kubectl create namespace garage
+kubectl -n garage create secret generic garage-camera --from-literal=url='rtsp://USER:PASS@CAMERA_IP:554/stream1'
+kubectl apply -k deploy/kubernetes                       # set the image in deployment.yaml / kustomization.yaml first
+```
+
+The UI is on NodePort **30808**. For a single node without a registry, build with Podman on the node and import the image into containerd:
+
+```bash
+podman save garage-heimdall:rocm | sudo ctr --address /run/k3s/containerd/containerd.sock -n k8s.io images import -
+```
+
+### First-time setup (5 minutes)
+
+1. **Settings → Vehicles:** add each vehicle with nickname, make, model, year, plate, whether it **backs in** or **parks nose-in**, its usual spot and a colour.
+2. **Settings → Camera areas:** with a live frame shown, drag a rectangle around the **door opening** and one around the **parking area**. Then name the spots, left to right.
+3. **Calibrate the door.** On the main page, with the door **closed**, press **This frame is CLOSED**. When it's **open**, press **This frame is OPEN**. Repeat once at night or with the lights off. Details: [docs/calibration.md](docs/calibration.md).
+4. *(Optional)* **Settings → Face recognition / Summary / Notifications.**
+
+## Configuration
+
+Settings come from three layers, each overriding the previous one:
+1. Built-in defaults.
+2. A JSON config file (`HEIMDALL_CONFIG`, default `/config/heimdall.json`). See [config/heimdall.example.json](config/heimdall.example.json).
+3. Settings saved from the **Settings page**, stored in `DATA_DIR/settings.json` and applied live with no restart.
+
+"Reset to config file" on the Settings page drops layer 3 and keeps a `.bak` copy.
+
+| Section | Keys | Meaning |
+|---|---|---|
+| `site` | `name`, `timezone` | header title, IANA timezone for all timestamps |
+| `vehicles[]` | `nickname`, `year`, `make`, `model`, `plate`, `parks` (`back-in`/`nose-in`), `spot`, `color` | the household vehicles; `plate` may be `null` |
+| `areas` | `door`, `parking` (`[x1,y1,x2,y2]` fractions of the frame), `spots` (names, left to right) | where to look |
+| `detection` | `fps`, `people`, `cats`, `dogs`, `person_threshold`, `vehicle_threshold`, `person_cooldown`, `pet_cooldown`, `min_frames`, `departure_window` | sensitivity and timing |
+| `faces` | `enabled`, `qdrant_url`, `collection`, `threshold` (cosine, default 0.40), `min_face_px`, `aliases` (`{"enrolled": "shown"}`), `refresh_seconds` | face recognition |
+| `summary` | `llm_url` (…/v1), `model` | daily summary |
+| `notifications` | `webhook_url`, `public_url`, `events` (`door`, `arrival`, `departure`, `absent`, `person`, `pet`, `face`) | webhook |
+| `retention` | `list_rows`, `events`, `snapshots` | how much history to keep |
+
+**Environment variables**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CAMERA_URL` | – | RTSP URL including credentials (keep it in a Secret). Never shown in the UI. |
+| `DATA_DIR` | `/data` | state, snapshots, door references, saved settings |
+| `HEIMDALL_CONFIG` | `/config/heimdall.json` | optional config file |
+| `QDRANT_URL`, `LLM_URL`, `LLM_MODEL` | – | defaults for the faces and summary settings |
+| `MODEL_PATH`, `FACE_MODELS` | `/models/…` | model locations (baked into the image) |
+| `DOOR_VOTES` | `12` | frames that must agree before the door state flips |
+| `NOPLATE_FRAMES`, `NOPLATE_OCR` | `30`, `10` | evidence needed to name a nose-in vehicle |
+
+## Web UI and API
+
+- `/`: the dashboard (live view, door, vehicles, summary, door cycles, people & pets, events).
+- `/settings`: the settings page.
+- `GET /api/stats`: everything the dashboard shows, as JSON.
+- `GET/POST /api/settings`, `POST /api/settings/reset`: read or save settings (validated; errors come back as `400` with a message).
+- `POST /api/door/open|closed`: label the current frame. It's refused when the frame clearly shows the opposite; add `?force=1` to override.
+- `POST /api/faces/reload`, `POST /api/summary`, `POST /api/webhook/test`.
+- `GET /frame.jpg` (annotated, 1280×720), `GET /raw.jpg` (full resolution), `GET /snap/<id>.jpg`, `GET /api/plates` (latest OCR pass), `GET /healthz`.
+
+**Webhook payload**
+
+```json
+{"source": "garage-heimdall", "site": "Garage", "time": "Tue 07:42:10", "kind": "departure",
+ "text": "Pickup left after 11h 05m at home", "vehicle": "pickup", "snap": 812,
+ "snapshot_url": "http://garage.local:30808/snap/812.jpg"}
+```
+
+**Prometheus metrics (`:9100`)**
+- `garage_door_open`, `garage_door_closed_score`, `garage_door_cycles_total`
+- `garage_vehicle_home{vehicle}`, `garage_vehicle_arrivals_total`, `garage_vehicle_departures_total`, `garage_plate_reads_total`
+- `garage_sightings_total{kind}`, `garage_faces_recognized_total{person}`
+- `garage_detector_fps`, `garage_inference_seconds`, `garage_camera_up`, `garage_model_info`
+
+## Privacy
+
+Video, plates, faces and snapshots stay on the box, in `DATA_DIR`. Face recognition only **reads** embeddings from your own Qdrant. The summary sends the event log text (no images) to the LLM endpoint you configure, so use a local one. The camera password lives only in `CAMERA_URL`. Don't commit `config/heimdall.json` (it's git-ignored) if it holds real plates.
+
+## Limitations
+
+- One camera per instance. Most consumer cameras allow only **one HD RTSP session**, so a second viewer of `stream1` is refused while Heimdall is connected.
+- Plate reading at night depends on the plate being ~60+ px wide in the frame. A unique 3-character half is enough to identify a vehicle that's already registered; unknown plates are not tracked.
+- Only one vehicle without a visible plate can be told apart reliably. Several nose-in vehicles fall back to spot assignment.
+- Face recognition works best within a few metres of the camera (faces ≥ ~40 px wide). It works in infrared too.
+
+## Repository layout
+
+```
+app/heimdall.py          the application (single file: pipeline, state, API)
+app/index.html           dashboard
+app/settings.html        settings page
+app/requirements.txt     Python dependencies (PyTorch installed separately)
+Containerfile            SUSE BCI Python image, ROCm / CUDA / CPU via build args
+config/                  example config (copy to heimdall.json for a real install)
+deploy/kubernetes/       namespace, Deployment + PVC, Service (NodePort 30808), kustomization, Secret example
+docs/                    architecture, calibration, camera notes, faces, troubleshooting
+tools/                   offline test scripts (door similarity, OCR, detector) for tuning on saved frames
+```
+
+## Troubleshooting
+
+See [docs/troubleshooting.md](docs/troubleshooting.md). The most common cases are a door stuck on the wrong state (fix it with the buttons), the video freezing in the browser, a camera refusing a second session, and faces not loading.

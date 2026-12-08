@@ -1,0 +1,979 @@
+"""Garage Heimdall: a garage watcher for one RTSP camera, running on an edge box with a GPU.
+
+The camera sits inside the garage and looks out through the door. Heimdall:
+- Door: compares the door area with labelled reference frames (open / closed) using an edge-map similarity, with
+  hysteresis. Closed references are learned automatically; open references come from the calibration buttons.
+- Vehicles: RT-DETR (COCO) finds vehicle boxes in the parking area while the door is open. A background OCR loop finds
+  text boxes in that area, zooms in and reads them (PP-OCR via RapidOCR); reads are matched to the registered plates
+  (full plate with one wrong character, or a unique 3-character half). A vehicle that parks nose-in (no rear plate in
+  view) is identified by appearance only on strong evidence. Who is home is settled per door cycle.
+- People and pets: person / cat / dog boxes anywhere in the frame create sightings with a snapshot.
+- Faces (optional): SFace embeddings matched against a Qdrant collection (for example the faces a Reachy Mini robot
+  has enrolled). A name needs two matching frames in one visit.
+- Summary (optional): an OpenAI-compatible LLM writes a short summary from the event log.
+- Notifications (optional): events are POSTed as JSON to a webhook.
+
+Settings: built-in defaults < config file (HEIMDALL_CONFIG, JSON) < settings saved from the web UI (DATA_DIR/settings.json).
+State (vehicles, door cycles, events, snapshots, door references) persists in DATA_DIR. Serves :8080 (UI + API) and
+:9100 (Prometheus metrics).
+"""
+import collections, copy, datetime, glob, json, os, re, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from zoneinfo import ZoneInfo
+
+import cv2
+import numpy as np
+import torch
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
+from rapidocr_onnxruntime import RapidOCR
+from transformers import AutoImageProcessor, AutoModelForObjectDetection
+
+VERSION = "0.1.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+URL = os.environ.get("CAMERA_URL", "rtsp://localhost:8554/garage")
+DATA = os.environ.get("DATA_DIR", "/data")
+CONFIG_FILE = os.environ.get("HEIMDALL_CONFIG", "/config/heimdall.json")
+SETTINGS_FILE = f"{DATA}/settings.json"
+for d in ("snaps", "door/open", "door/closed"):
+    os.makedirs(f"{DATA}/{d}", exist_ok=True)
+
+# ---------------------------------------------------------------- settings
+DEFAULTS = {
+    "site": {"name": "Garage", "timezone": "America/New_York"},
+    "vehicles": [],
+    "areas": {"door": [0.25, 0.24, 0.78, 0.79], "parking": [0.24, 0.24, 0.79, 0.84], "spots": ["left", "right"]},
+    "detection": {"fps": 5, "people": True, "cats": True, "dogs": True, "person_threshold": 0.45, "vehicle_threshold": 0.3,
+                  "person_cooldown": 60, "pet_cooldown": 90, "departure_window": 30, "min_frames": 3},
+    "faces": {"enabled": bool(os.environ.get("QDRANT_URL")), "qdrant_url": os.environ.get("QDRANT_URL", ""),
+              "collection": "face_embeddings", "threshold": 0.40, "min_face_px": 36, "aliases": {}, "refresh_seconds": 120},
+    "summary": {"llm_url": os.environ.get("LLM_URL", ""), "model": os.environ.get("LLM_MODEL", "")},
+    "notifications": {"webhook_url": "", "events": ["arrival", "departure", "face"], "public_url": ""},
+    "retention": {"list_rows": 20, "events": 300, "snapshots": 800},
+}
+EVENT_KINDS = ["door", "arrival", "departure", "absent", "person", "pet", "face"]
+COLORS = ["#7f9cb8", "#e0b25c", "#5cc4e0", "#d97ab8", "#8fd36b", "#f08a5d"]
+
+
+def deep_merge(base, over):
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else copy.deepcopy(v)
+    return out
+
+
+def slug(s):
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "vehicle"
+
+
+def normalize_vehicle(v, i):
+    """Fill in a vehicle entry; accepts the short form {nickname, make, model, plate, parks}."""
+    v = dict(v)
+    v["make"], v["model"] = str(v.get("make", "")).strip(), str(v.get("model", "")).strip()
+    v["year"] = str(v.get("year", "")).strip()
+    v["nickname"] = str(v.get("nickname") or v.get("short") or v["model"] or f"Vehicle {i + 1}").strip()
+    v["id"] = slug(v.get("id") or v["nickname"])
+    plate = re.sub(r"\s+", " ", str(v.get("plate") or "").upper()).strip()
+    v["plate"] = plate or None
+    v["parks"] = v.get("parks") if v.get("parks") in ("back-in", "nose-in") else ("back-in" if plate else "nose-in")
+    v["spot"] = v.get("spot") or (v.get("usual_spots") or [None])[0]
+    v["color"] = v.get("color") or COLORS[i % len(COLORS)]
+    v["name"] = " ".join(x for x in (v["make"], v["model"]) if x) or v["nickname"]
+    v["short"] = v["nickname"]
+    v["plate_visible"] = bool(v["plate"]) and v["parks"] == "back-in"
+    return v
+
+
+def validate(s):
+    """Raise ValueError with a readable message when a settings document is not usable."""
+    err = []
+    for key in ("door", "parking"):
+        r = s["areas"].get(key)
+        if not (isinstance(r, list) and len(r) == 4 and all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in r) and r[0] < r[2] and r[1] < r[3]):
+            err.append(f"areas.{key} must be [x1, y1, x2, y2] fractions with x1 < x2 and y1 < y2")
+    if not (isinstance(s["areas"].get("spots"), list) and 1 <= len(s["areas"]["spots"]) <= 6):
+        err.append("areas.spots must list 1 to 6 spot names")
+    ids = [slug(v.get("id") or v.get("nickname") or v.get("short") or v.get("model") or "") for v in s["vehicles"]]
+    if len(ids) != len(set(ids)):
+        err.append("vehicle nicknames must be unique")
+    for v in s["vehicles"]:
+        p = re.sub(r"[^A-Z0-9]", "", str(v.get("plate") or "").upper())
+        if p and not 4 <= len(p) <= 8:
+            err.append(f"plate {v.get('plate')!r} should have 4 to 8 letters/digits")
+    d = s["detection"]
+    for k, lo, hi in (("fps", 1, 15), ("person_threshold", 0.1, 0.95), ("vehicle_threshold", 0.1, 0.95), ("person_cooldown", 5, 3600),
+                      ("pet_cooldown", 5, 3600), ("departure_window", 10, 600), ("min_frames", 1, 20)):
+        if not isinstance(d.get(k), (int, float)) or not lo <= d[k] <= hi:
+            err.append(f"detection.{k} must be between {lo} and {hi}")
+    if not 0.2 <= float(s["faces"].get("threshold", 0)) <= 0.9:
+        err.append("faces.threshold must be between 0.2 and 0.9")
+    try:
+        ZoneInfo(s["site"]["timezone"])
+    except Exception:
+        err.append(f"unknown timezone {s['site'].get('timezone')!r}")
+    if err:
+        raise ValueError("; ".join(err))
+
+
+def load_settings():
+    s = copy.deepcopy(DEFAULTS)
+    if os.path.exists(CONFIG_FILE):
+        s = deep_merge(s, json.load(open(CONFIG_FILE)))
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            s = deep_merge(s, json.load(open(SETTINGS_FILE)))
+        except Exception as e:
+            print("settings.json ignored:", e, flush=True)
+    validate(s)
+    return s
+
+
+S = {}
+SITE = TZ = DOOR_ROI = PARK = None
+SPOTS, VEH, REG, FRAG = {}, {}, {}, {}
+
+
+def apply_settings(s):
+    """Recompute everything derived from the settings; safe to call while running."""
+    global S, SITE, TZ, DOOR_ROI, PARK, SPOTS, VEH, REG, FRAG
+    S = s
+    SITE = s["site"]["name"]
+    TZ = ZoneInfo(s["site"]["timezone"])
+    DOOR_ROI = s["areas"]["door"]
+    x1, y1, x2, y2 = s["areas"]["parking"]
+    PARK = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], np.float32)
+    names = s["areas"]["spots"]
+    step_w = (x2 - x1) / len(names)
+    SPOTS = {n: np.array([[x1 + i * step_w, y1], [x1 + (i + 1) * step_w, y1], [x1 + (i + 1) * step_w, y2], [x1 + i * step_w, y2]], np.float32)
+             for i, n in enumerate(names)}
+    VEH = {v["id"]: v for v in (normalize_vehicle(v, i) for i, v in enumerate(s["vehicles"]))}
+    REG = {canon(v["plate"]): k for k, v in VEH.items() if v.get("plate")}
+    frag = collections.defaultdict(set)   # 3-char halves that belong to exactly one plate identify a vehicle at night
+    for cp, k in REG.items():
+        for f in (cp[:3], cp[3:]):
+            if len(f) == 3:
+                frag[f].add(k)
+    FRAG = {f: next(iter(ks)) for f, ks in frag.items() if len(ks) == 1}
+    for k in VEH:
+        st["vehicles"].setdefault(k, {"home": None, "since": None, "last_seen": None, "how": None, "plate_read": None, "spot": None})
+        vehicles.setdefault(k, {"seen": 0.0})
+
+
+CONF = str.maketrans({"O": "0", "Q": "0", "D": "0", "U": "0", "I": "1", "L": "1", "J": "1", "B": "8", "S": "5", "Z": "2", "G": "6"})
+
+
+def canon(p):
+    return re.sub(r"[^A-Z0-9]", "", p.upper()).translate(CONF)
+
+
+# ---------------------------------------------------------------- models
+dev = "cuda" if torch.cuda.is_available() else "cpu"
+DEVNAME = torch.cuda.get_device_name(0) if dev == "cuda" else "CPU"
+MODELPATH = os.environ.get("MODEL_PATH", "/models/rtdetr_v2_r18vd")
+proc = AutoImageProcessor.from_pretrained(MODELPATH)
+model = AutoModelForObjectDetection.from_pretrained(MODELPATH).to(dev).eval()
+ocr = RapidOCR()
+FMODELS = os.environ.get("FACE_MODELS", "/models/face")
+face_det = cv2.FaceDetectorYN.create(f"{FMODELS}/face_detection_yunet_2023mar.onnx", "", (320, 320), 0.8, 0.3, 50)
+face_rec = cv2.FaceRecognizerSF.create(f"{FMODELS}/face_recognition_sface_2021dec.onnx", "")
+faces = {"names": [], "embs": np.zeros((0, 128), np.float32), "loaded": None, "error": None, "people": []}
+slock = threading.RLock()
+
+g_door = Gauge("garage_door_open", "1 while the garage door is open, 0 closed")
+g_door_score = Gauge("garage_door_closed_score", "Similarity of the door area to the closed references")
+c_cycles = Counter("garage_door_cycles_total", "Door open/close cycles")
+g_home = Gauge("garage_vehicle_home", "1 while the vehicle is home", ["vehicle"])
+c_arr = Counter("garage_vehicle_arrivals_total", "Vehicle arrivals", ["vehicle"])
+c_dep = Counter("garage_vehicle_departures_total", "Vehicle departures", ["vehicle"])
+c_plates = Counter("garage_plate_reads_total", "Plate identifications", ["vehicle"])
+c_seen = Counter("garage_sightings_total", "People and pet sightings", ["kind"])
+c_faces = Counter("garage_faces_recognized_total", "People recognized by face", ["person"])
+g_fps = Gauge("garage_detector_fps", "Frames analysed per second")
+g_up = Gauge("garage_camera_up", "1 when the camera stream delivers frames")
+h_lat = Histogram("garage_inference_seconds", "Detector time per frame", buckets=(0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2))
+g_info = Gauge("garage_model_info", "Models and device in use", ["version", "detector", "ocr", "device"])
+g_info.labels(VERSION, "RT-DETR v2 R18", "PP-OCR (RapidOCR)", DEVNAME).set(1)
+
+now = time.time
+
+
+def ts(t=None, day=False):
+    d = datetime.datetime.fromtimestamp(t or now(), TZ)
+    return d.strftime("%a %H:%M:%S" if day else "%H:%M:%S")
+
+
+def fmt(sec):
+    sec = int(sec)
+    if sec >= 86400:
+        return f"{sec // 86400}d {sec % 86400 // 3600}h"
+    if sec >= 3600:
+        return f"{sec // 3600}h {sec % 3600 // 60:02d}m"
+    return f"{sec // 60}m {sec % 60:02d}s"
+
+
+# ---------------------------------------------------------------- persistent state
+STATE_F = f"{DATA}/state.json"
+st = {"door": {"open": None, "since": None}, "cycles": [], "events": [], "sightings": [], "nid": 0, "people_seen": {}, "vehicles": {}}
+if os.path.exists(STATE_F):
+    try:
+        old = json.load(open(STATE_F))
+        for k in ("door", "cycles", "events", "sightings", "nid", "people_seen", "vehicles"):
+            st[k] = old.get(k, st[k])
+    except Exception as e:
+        print("state load failed:", e, flush=True)
+vehicles = {}            # last time each known vehicle was in view (not persisted)
+
+
+def save():
+    with slock:
+        tmp = STATE_F + ".tmp"
+        json.dump(st, open(tmp, "w"))
+        os.replace(tmp, STATE_F)
+
+
+def nid():
+    st["nid"] += 1
+    return st["nid"]
+
+
+def notify(ev):
+    n = S["notifications"]
+    if not n.get("webhook_url") or ev["kind"] not in n.get("events", []):
+        return
+    body = {"source": "garage-heimdall", "site": SITE} | {k: v for k, v in ev.items() if k != "t"}
+    if ev.get("snap") and n.get("public_url"):
+        body["snapshot_url"] = f"{n['public_url'].rstrip('/')}/snap/{ev['snap']}.jpg"
+
+    def post():
+        try:
+            req = urllib.request.Request(n["webhook_url"], data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception as e:
+            print("webhook failed:", e, flush=True)
+    threading.Thread(target=post, daemon=True).start()
+
+
+def event(kind, text, snap=None, **kw):
+    ev = {"t": now(), "time": ts(day=True), "kind": kind, "text": text, "snap": snap, **kw}
+    with slock:
+        st["events"].insert(0, ev)
+        del st["events"][S["retention"]["events"]:]
+    print(f"[{kind}] {text}", flush=True)
+    save()
+    notify(ev)
+
+
+def snapshot(frame, box=None):
+    i = nid()
+    img = frame
+    if box is not None:  # keep context: the box plus a margin, at least 16:9
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = box
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        bw = max(x2 - x1, (y2 - y1) * 16 / 9) * 1.6
+        bh = bw * 9 / 16
+        x1, x2 = int(max(0, cx - bw / 2)), int(min(w, cx + bw / 2))
+        y1, y2 = int(max(0, cy - bh / 2)), int(min(h, cy + bh / 2))
+        img = frame[y1:y2, x1:x2]
+    cv2.imwrite(f"{DATA}/snaps/{i}.jpg", cv2.resize(img, (640, 360)), [cv2.IMWRITE_JPEG_QUALITY, 82])
+    for f in sorted(glob.glob(f"{DATA}/snaps/*.jpg"), key=os.path.getmtime)[:-S["retention"]["snapshots"]]:
+        os.remove(f)
+    return i
+
+
+# ---------------------------------------------------------------- door
+door = {"dark": False, "votes": collections.deque(maxlen=int(os.environ.get("DOOR_VOTES", "12"))), "closed_score": 0.0,
+        "open_score": 0.0, "learned": 0.0, "cycle_seen": set()}
+refs = {"open": [], "closed": []}
+
+
+def door_feat(img):
+    h, w = img.shape[:2]
+    x1, y1, x2, y2 = int(DOOR_ROI[0] * w), int(DOOR_ROI[1] * h), int(DOOR_ROI[2] * w), int(DOOR_ROI[3] * h)
+    g = cv2.resize(cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+    door["dark"] = float(g.mean()) < 22 or float(g.std()) < 9   # lights going off / IR switch-over: no information
+    g = cv2.equalizeHist(g)
+    e = np.abs(cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3))
+    return ((e - e.mean()) / (e.std() + 1e-6)).ravel()
+
+
+def load_refs():
+    for lab in refs:
+        refs[lab] = [(f, door_feat(cv2.imread(f))) for f in sorted(glob.glob(f"{DATA}/door/{lab}/*.jpg")) if cv2.imread(f) is not None]
+    print(f"door references: {len(refs['open'])} open, {len(refs['closed'])} closed", flush=True)
+
+
+def add_ref(lab, frame):
+    f = f"{DATA}/door/{lab}/{int(now())}.jpg"
+    cv2.imwrite(f, frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    refs[lab].append((f, door_feat(frame)))
+    if len(refs[lab]) > 60:  # keep the first ones (usually hand-labelled) and the newest
+        os.remove(refs[lab].pop(5)[0])
+
+
+def score(feat, lab):
+    return max((float(np.dot(feat, r)) / len(feat) for _, r in refs[lab]), default=0.0)
+
+
+def door_step(frame):
+    """Returns True while the door is open (after hysteresis)."""
+    f = door_feat(frame)
+    cs, os_ = score(f, "closed"), score(f, "open")
+    door.update(closed_score=round(cs, 2), open_score=round(os_, 2))
+    cy = st["cycles"][0] if st["cycles"] and st["door"]["open"] else None
+    if cy and cy.get("closed") is None and not door["dark"]:
+        cy["cs_n"] = cy.get("cs_n", 0) + 1; cy["cs_hi"] = cy.get("cs_hi", 0) + (cs >= 0.5)
+    g_door_score.set(cs)
+    if door["dark"] or not refs["closed"]:
+        vote = None          # no information, or not calibrated yet
+    elif cs >= 0.5 and cs > os_:
+        vote = "closed"
+    elif cs < 0.3 and (os_ >= 0.25 or cs < 0.15):
+        vote = "open"
+    else:
+        vote = None          # motion blur, headlights, someone in front of the door: keep the current state
+    door["votes"].append(vote)
+    if len(door["votes"]) == door["votes"].maxlen and len(set(door["votes"])) == 1 and vote:
+        new = vote == "open"
+        if new != st["door"]["open"]:
+            set_door(new, frame)
+        # only closed frames are learned automatically: the closed door looks the same every time, while an open
+        # frame can be anything (people, cars, light), so open references come from the calibration buttons only
+        stable = now() - (st["door"].get("since") or now()) > 60
+        if stable and vote == "closed" and now() - door["learned"] > 1800 and 0.5 <= cs < 0.8 and not someone_in_view():
+            add_ref("closed", frame); door["learned"] = now()
+    return bool(st["door"]["open"])
+
+
+def someone_in_view():
+    o = live.get("objects", {})
+    return bool(o.get("person") or o.get("cat") or o.get("dog"))
+
+
+def at_home():
+    return [k for k, v in st["vehicles"].items() if v.get("home") and k in VEH]
+
+
+def set_door(is_open, frame):
+    t = now()
+    with slock:
+        prev = st["door"]["open"]
+        st["door"].update(open=is_open, since=t)
+        snap = snapshot(cv2.resize(frame, (1280, 720)))
+        if is_open:
+            st["cycles"].insert(0, {"id": snap, "opened": t, "closed": None, "at_open": at_home(), "at_close": None, "changes": []})
+            del st["cycles"][200:]
+            door["cycle_seen"] = set()
+            c_cycles.inc()
+        elif st["cycles"] and st["cycles"][0]["closed"] is None:
+            cy = st["cycles"][0]
+            settle_cycle(t, frame)
+            cy.update(closed=t, at_close=at_home(), close_snap=snap)
+    g_door.set(int(is_open))
+    event("door", ("Garage door opened" if is_open else "Garage door closed") if prev is not None
+          else f"Door state learned: {'open' if is_open else 'closed'}", snap=snap)
+
+
+# ---------------------------------------------------------------- detection
+def detect(frame):
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    with torch.no_grad():
+        inp = proc(images=rgb, return_tensors="pt").to(dev)
+        out = model(**inp)
+        res = proc.post_process_object_detection(out, target_sizes=torch.tensor([rgb.shape[:2]]).to(dev), threshold=0.25)[0]
+    return [(model.config.id2label[int(l)], b.tolist(), float(s)) for b, l, s in zip(res["boxes"].cpu(), res["labels"].cpu(), res["scores"].cpu())]
+
+
+def match_plate(text):
+    """(vehicle id or None, 'full' | 'partial') for OCR text from one plate."""
+    s = canon(text)
+    for cp, vid in REG.items():
+        n = len(cp)
+        for i in range(max(1, len(s) - n + 1)):
+            w = s[i:i + n]
+            if len(w) == n and sum(a != b for a, b in zip(w, cp)) <= 1:
+                return vid, "full"
+    hits = {FRAG[s[i:i + 3]] for i in range(len(s) - 2) if s[i:i + 3] in FRAG}
+    return (hits.pop(), "partial") if len(hits) == 1 else (None, None)
+
+
+def ocr_pass(frame):
+    """Find text boxes in the parking area (plates), zoom into each, read it. Returns items in frame coordinates."""
+    h, w = frame.shape[:2]
+    x0, y0 = int(PARK[:, 0].min() * w), int(PARK[:, 1].min() * h)
+    roi = frame[y0:int(PARK[:, 1].max() * h), x0:int(PARK[:, 0].max() * w)]
+    dets, _ = ocr(roi, use_det=True, use_cls=False, use_rec=False)
+    items = []
+    for it in (dets or []):
+        pts = np.array(it if np.array(it, dtype=object).shape == (4, 2) else it[0], np.float32)
+        bx1, by1 = pts.min(0); bx2, by2 = pts.max(0)
+        bw, bh = bx2 - bx1, by2 - by1
+        if bw < 12 or bh < 6 or bw > 0.2 * w or bw / max(bh, 1) > 8:
+            continue
+        cx, pw = (bx1 + bx2) / 2, max(bw * 1.4, bh * 4.2)   # a plate logo can split the text: take a plate-wide crop
+        cx1, cx2 = int(max(0, cx - pw / 2)), int(min(roi.shape[1], cx + pw / 2))
+        cy1, cy2 = int(max(0, by1 - bh * 0.35)), int(min(roi.shape[0], by2 + bh * 0.35))
+        crop = roi[cy1:cy2, cx1:cx2]
+        if crop.size == 0:
+            continue
+        crop = cv2.resize(crop, None, fx=96 / crop.shape[0], fy=96 / crop.shape[0], interpolation=cv2.INTER_CUBIC)
+        r, _ = ocr(crop, use_det=False, use_cls=False, use_rec=True)
+        txt = "".join(x[1] if isinstance(x, (list, tuple)) and len(x) >= 2 and isinstance(x[1], str)
+                      else (x[0] if isinstance(x, (list, tuple)) and isinstance(x[0], str) else "") for x in (r or []))
+        vid, how = match_plate(txt) if txt else (None, None)
+        items.append({"box": (cx1 + x0, cy1 + y0, cx2 + x0, cy2 + y0), "text": txt, "vid": vid, "how": how})
+    return items
+
+
+plates = {"items": [], "t": 0.0, "n": 0}
+
+
+def ocr_worker():
+    while True:
+        raw = live.get("raw")
+        if raw is None or not st["door"]["open"] or not VEH:
+            time.sleep(0.5); continue
+        try:
+            items = ocr_pass(raw)
+            plates.update(items=items, t=now()); plates["n"] += 1
+        except Exception as e:
+            print("ocr error:", repr(e), flush=True); time.sleep(1)
+
+
+def in_poly(poly, frame, pt):
+    h, w = frame.shape[:2]
+    return cv2.pointPolygonTest((poly * [w, h]).astype(np.int32), pt, False) >= 0
+
+
+def spot_of(frame, box):
+    c = ((box[0] + box[2]) / 2, box[3] - (box[3] - box[1]) * 0.15)
+    return next((k for k, p in SPOTS.items() if in_poly(p, frame, c)), None)
+
+
+def iou(a, b):
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    i = ix * iy
+    return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i + 1e-6)
+
+
+def inside(item_box, vbox):
+    cx, cy = (item_box[0] + item_box[2]) / 2, (item_box[1] + item_box[3]) / 2
+    return vbox[0] <= cx <= vbox[2] and vbox[1] + 0.3 * (vbox[3] - vbox[1]) <= cy <= vbox[3] + 20
+
+
+tracks = []          # short-lived vehicle tracks: box, plate votes, text evidence, identity
+last_sight = collections.defaultdict(float)
+streak = collections.defaultdict(int)
+spot_seen = {}
+live = {"jpg": None, "up": False, "fps": 0.0, "ms": 0, "objects": {}}
+NOPLATE_FRAMES = int(os.environ.get("NOPLATE_FRAMES", "30"))
+NOPLATE_OCR = int(os.environ.get("NOPLATE_OCR", "10"))
+
+
+def identify(tr):
+    """Plate first; then spot continuity for a vehicle already home; a nose-in vehicle only on strong evidence."""
+    taken = {t["id"] for t in tracks if t is not tr and t["id"]}
+    if tr["plates"]:
+        vid, n = tr["plates"].most_common(1)[0]
+        if vid and n >= 2 and vid not in taken and vid in VEH:
+            return vid, "plate"
+    if tr["n"] < 8:
+        return None, None
+    if tr["spot"]:
+        same = [k for k, v in st["vehicles"].items() if k in VEH and v.get("home") and v.get("spot") == tr["spot"] and k not in taken]
+        if len(same) == 1:
+            return same[0], st["vehicles"][same[0]].get("how") or "spot"
+    # nose-in vehicle: seen for a while, many OCR passes and never any text (an unreadable plate still shows as text)
+    if tr["n"] >= NOPLATE_FRAMES and tr["ocr_passes"] >= NOPLATE_OCR and tr["text_seen"] == 0:
+        noplate = [k for k, v in VEH.items() if not v["plate_visible"] and k not in taken]
+        if tr["spot"]:
+            in_spot = [k for k in noplate if VEH[k].get("spot") == tr["spot"]]
+            noplate = in_spot or noplate
+        if len(noplate) == 1:
+            return noplate[0], "appearance"
+    return None, None
+
+
+def arrive(k, how, t, frame, box):
+    v = st["vehicles"][k]
+    v.update(home=True, since=t, how=how)
+    c_arr.labels(k).inc(); g_home.labels(k).set(1)
+    with slock:
+        if st["cycles"] and st["cycles"][0]["closed"] is None:
+            st["cycles"][0]["changes"].append({"vehicle": k, "change": "arrived", "time": ts(t)})
+    detail = {"plate": f" (plate {VEH[k]['plate']})", "appearance": " (identified by appearance)"}.get(how, "")
+    tr = next((x for x in tracks if x["id"] == k), None)
+    moved = False
+    if tr and tr.get("first_box"):  # drove in view (centre moved > 6% of the frame width) vs. parked all along
+        fb, fw = tr["first_box"], frame.shape[1]
+        moved = abs((fb[0] + fb[2]) / 2 - (box[0] + box[2]) / 2) > 0.06 * fw or abs(fb[3] - box[3]) > 0.06 * fw
+    event("arrival", f"{VEH[k]['nickname']} {'arrived' if moved else 'is home'}{detail}", snap=snapshot(frame, box), vehicle=k)
+
+
+def depart(k, t, frame, when=None):
+    v = st["vehicles"][k]
+    when = when or t
+    dur = when - v["since"] if v.get("since") else None
+    v.update(home=False, since=when)
+    c_dep.labels(k).inc(); g_home.labels(k).set(0)
+    with slock:
+        if st["cycles"] and st["cycles"][0]["closed"] is None:
+            st["cycles"][0]["changes"].append({"vehicle": k, "change": "left", "time": ts(when)})
+    event("departure", f"{VEH[k]['nickname']} left" + (f" after {fmt(dur)} at home" if dur and dur > 60 else ""),
+          snap=snapshot(cv2.resize(frame, (1280, 720))), vehicle=k)
+
+
+def settle_cycle(t, frame, window=None):
+    """At door close (or every minute while left open): home vehicles not seen in the last `window` s have left,
+    unless an unidentified vehicle still sits in their spot. Skipped when the door mostly still looked closed."""
+    window = window or S["detection"]["departure_window"]
+    cy = st["cycles"][0] if st["cycles"] else None
+    if not cy or t - cy["opened"] < 15:
+        return
+    if cy.get("cs_n") and cy.get("cs_hi", 0) / cy["cs_n"] > 0.3:
+        print(f"settle skipped: door looked closed in {cy['cs_hi']}/{cy['cs_n']} frames of this cycle", flush=True)
+        return
+    occupied = {sp for sp, last in spot_seen.items() if t - last < window}
+    for k, v in st["vehicles"].items():
+        if k not in VEH or not v.get("home") or t - vehicles[k]["seen"] < window or v.get("spot") in occupied:
+            continue
+        if k in door["cycle_seen"]:
+            depart(k, t, frame, when=vehicles[k]["seen"])
+        else:
+            v.update(home=False, since=t); g_home.labels(k).set(0)
+            event("absent", f"{VEH[k]['nickname']} not seen while the door was open: marked away", vehicle=k)
+
+
+COL = {"person": (255, 170, 60), "cat": (230, 120, 255), "dog": (230, 120, 255)}
+
+
+def merge(boxes, drop_containers=False):
+    out = []
+    for lab, b, s in sorted(boxes, key=lambda x: -x[2]):
+        if all(iou(b, o[1]) < 0.5 for o in out):
+            out.append((lab, b, s))
+    if drop_containers:  # a big box that swallows another vehicle box (house, two vehicles seen as one bus)
+        def cover(small, big):
+            ix = max(0, min(small[2], big[2]) - max(small[0], big[0])); iy = max(0, min(small[3], big[3]) - max(small[1], big[1]))
+            return ix * iy / ((small[2] - small[0]) * (small[3] - small[1]) + 1e-6)
+        area = lambda b: (b[2] - b[0]) * (b[3] - b[1])
+        out = [o for o in out if not any(p is not o and area(p[1]) < 0.7 * area(o[1]) and cover(p[1], o[1]) > 0.8 for p in out)]
+    return out
+
+
+# ---------------------------------------------------------------- faces
+def load_faces():
+    """Pull enrolled people (payload.name + SFace 128-D vectors) from a Qdrant collection."""
+    f = S["faces"]
+    if not f.get("enabled") or not f.get("qdrant_url"):
+        faces.update(names=[], embs=np.zeros((0, 128), np.float32), people=[], error="face recognition is off")
+        return
+    try:
+        pts, off, base = [], None, f["qdrant_url"].rstrip("/")
+        while True:
+            body = {"limit": 256, "with_payload": True, "with_vector": True} | ({"offset": off} if off else {})
+            req = urllib.request.Request(f"{base}/collections/{f['collection']}/points/scroll", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            r = json.load(urllib.request.urlopen(req, timeout=6))["result"]
+            pts += r["points"]; off = r.get("next_page_offset")
+            if not off:
+                break
+        pts = [p for p in pts if p.get("payload", {}).get("name") and p.get("vector")]
+        e = np.array([p["vector"] for p in pts], np.float32).reshape(-1, 128)
+        e /= np.linalg.norm(e, axis=1, keepdims=True) + 1e-9
+        names = [f.get("aliases", {}).get(p["payload"]["name"], p["payload"]["name"]) for p in pts]
+        faces.update(names=names, embs=e, loaded=now(), error=None, people=sorted(set(names)))
+        print(f"faces: {len(pts)} embeddings for {faces['people']}", flush=True)
+    except Exception as ex:
+        faces["error"] = str(ex); print("faces load failed:", ex, flush=True)
+
+
+def faces_worker():
+    while True:
+        load_faces(); time.sleep(int(S["faces"].get("refresh_seconds", 120)))
+
+
+who = {"votes": collections.Counter(), "last_person": 0.0, "announced": {}, "seen": {}, "logged": 0.0, "cand": None}
+
+
+def face_id(frame, box):
+    """(name or None, score, face box in frame) for the largest face in the upper part of a person box."""
+    if not len(faces["embs"]):
+        return None, 0.0, None
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    bh = y2 - y1
+    cx1, cy1 = int(max(0, x1 - 0.1 * (x2 - x1))), int(max(0, y1 - 0.05 * bh))
+    cx2, cy2 = int(min(w, x2 + 0.1 * (x2 - x1))), int(min(h, y1 + 0.6 * bh))
+    crop = frame[cy1:cy2, cx1:cx2]
+    if crop.size == 0:
+        return None, 0.0, None
+    k = min(1.0, 960 / max(crop.shape[:2]))
+    small = cv2.resize(crop, None, fx=k, fy=k) if k < 1 else crop
+    face_det.setInputSize((small.shape[1], small.shape[0]))
+    _, fs = face_det.detect(small)
+    if fs is None or not len(fs):
+        return None, 0.0, None
+    f = max(fs, key=lambda r: r[2] * r[3]).copy()
+    f[:14] /= k                                    # back to crop coordinates
+    if f[2] < S["faces"]["min_face_px"]:
+        return None, 0.0, None
+    feat = face_rec.feature(face_rec.alignCrop(crop, f)).ravel().astype(np.float32)
+    feat /= np.linalg.norm(feat) + 1e-9
+    sims = faces["embs"] @ feat
+    i = int(np.argmax(sims))
+    who["cand"] = faces["names"][i]
+    fb = (cx1 + f[0], cy1 + f[1], cx1 + f[0] + f[2], cy1 + f[1] + f[3])
+    return (faces["names"][i] if sims[i] >= S["faces"]["threshold"] else None), float(sims[i]), fb
+
+
+def recognise(frame, out, pp_dets, t):
+    """Face match on person boxes; a name needs 2 matching frames in the same visit before it is announced."""
+    if t - who["last_person"] > 8:
+        who["votes"].clear()
+    persons = [b for l, b, _ in pp_dets if l == "person"]
+    if persons:
+        who["last_person"] = t
+    for b in persons:
+        name, sc, fb = face_id(frame, b)
+        if fb is None:
+            continue
+        if t - who["logged"] > 1.0:   # one diagnostic line per second: the closest match even below the threshold
+            who["logged"] = t
+            ir = bool(np.abs(frame[::8, ::8, 0].astype(int) - frame[::8, ::8, 2].astype(int)).mean() < 3)
+            print(f"face seen: match={name or '-'} closest={who['cand']} score={sc:.2f} width={int(fb[2] - fb[0])}px ir={ir}", flush=True)
+        col = (60, 220, 120) if name else (200, 200, 200)
+        cv2.rectangle(out, (int(fb[0]), int(fb[1])), (int(fb[2]), int(fb[3])), col, 3)
+        cv2.putText(out, f"{name} {sc:.2f}" if name else f"face {sc:.2f}", (int(fb[0]), int(fb[1]) - 12), cv2.FONT_HERSHEY_SIMPLEX, 1.2, col, 3)
+        if not name:
+            continue
+        who["votes"][name] += 1
+        who["seen"][name] = t
+        with slock:
+            st["people_seen"][name] = t
+        if who["votes"][name] >= 2 and t - who["announced"].get(name, 0) > S["detection"]["person_cooldown"] * 5:
+            who["announced"][name] = t
+            sid = snapshot(frame, b)
+            with slock:
+                recent = next((x for x in st["sightings"] if x["kind"] == "person" and t - x["t"] < 30 and not x.get("name")), None)
+                if recent:
+                    recent["name"] = name; recent["score"] = round(sc, 2)
+                else:
+                    st["sightings"].insert(0, {"id": sid, "kind": "person", "count": 1, "time": ts(t, day=True), "t": t,
+                                               "door": "open" if st["door"]["open"] else "closed", "name": name, "score": round(sc, 2)})
+            c_faces.labels(name).inc()
+            event("face", f"{name} recognized (face match {sc:.2f})", snap=sid, person=name)
+
+
+# ---------------------------------------------------------------- per-frame pipeline
+def step(frame):
+    t = now()
+    h, w = frame.shape[:2]
+    D = S["detection"]
+    is_open = door_step(frame)
+    dets = detect(frame)
+    out = frame.copy()
+    counts = collections.Counter()
+    kinds = {"person"} if D["people"] else set()
+    kinds |= ({"cat"} if D["cats"] else set()) | ({"dog"} if D["dogs"] else set())
+    pp_dets = merge([(l, b, s) for l, b, s in dets if l in kinds and s >= D["person_threshold"]])  # one label per object
+    for lab, b, sc in pp_dets:   # people and pets: anywhere in the frame, door open or closed
+        counts[lab] += 1
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), COL[lab], 4)
+        cv2.putText(out, f"{lab} {sc:.2f}", (int(b[0]) + 6, int(b[1]) + 34), cv2.FONT_HERSHEY_SIMPLEX, 1.2, COL[lab], 3)
+    for lab in ("person", "cat", "dog"):
+        streak[lab] = streak[lab] + 1 if counts[lab] else 0
+    for lab, n in counts.items():
+        kind = "pet" if lab in ("cat", "dog") else "person"
+        if streak[lab] < D["min_frames"]:   # a blur in front of the lens is one frame; a real visitor stays a few
+            continue
+        if t - last_sight[lab] > (D["pet_cooldown"] if kind == "pet" else D["person_cooldown"]):
+            box = max((b for l, b, s in pp_dets if l == lab), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+            sid = snapshot(frame, box)
+            with slock:
+                st["sightings"].insert(0, {"id": sid, "kind": lab, "count": n, "time": ts(t, day=True), "t": t,
+                                           "door": "open" if is_open else "closed"})
+                del st["sightings"][120:]
+            c_seen.labels(lab).inc()
+            what = {"person": "Person", "cat": "Cat", "dog": "Dog"}[lab] + ("s" if n > 1 else "")
+            event(kind, f"{n if n > 1 else ''} {what} seen".strip() + (" in the garage" if not is_open else ""), snap=sid)
+        last_sight[lab] = t
+    if counts.get("person") and len(faces["embs"]):
+        try:
+            recognise(frame, out, pp_dets, t)
+        except Exception as e:
+            print("face error:", repr(e), flush=True)
+    vb = []
+    if is_open:   # vehicles, class-agnostic: the detector flips car/truck/bus on large EVs, especially at night
+        vb = merge([(l, b, s) for l, b, s in dets if l in ("car", "truck", "bus") and s >= D["vehicle_threshold"]
+                    and 0.02 * w * h < (b[2] - b[0]) * (b[3] - b[1]) < 0.4 * w * h
+                    and in_poly(PARK, frame, ((b[0] + b[2]) / 2, b[3]))], drop_containers=True)
+    fresh_ocr = plates["t"]
+    for lab, b, sc in vb:
+        tr = max(tracks, key=lambda x: iou(x["box"], b), default=None)
+        if tr is None or iou(tr["box"], b) < 0.3:
+            tr = {"box": b, "first_box": b, "plates": collections.Counter(), "n": 0, "id": None, "how": None,
+                  "ocr_passes": 0, "ocr_t": 0.0, "text_seen": 0, "spot": None}
+            tracks.append(tr)
+        tr.update(box=b, last=t)
+        tr["n"] += 1
+        tr["spot"] = spot_of(frame, b) or tr["spot"]
+        if tr["spot"]:
+            spot_seen[tr["spot"]] = t
+        if fresh_ocr > tr["ocr_t"] and fresh_ocr > t - 2:
+            tr["ocr_t"] = fresh_ocr; tr["ocr_passes"] += 1
+            mine = [i for i in plates["items"] if inside(i["box"], b)]
+            if mine:
+                tr["text_seen"] += 1
+            for i in mine:
+                if i["vid"]:
+                    tr["plates"][i["vid"]] += 1
+                pb = i["box"]
+                cv2.rectangle(out, (int(pb[0]), int(pb[1])), (int(pb[2]), int(pb[3])), (0, 220, 255), 3)
+        vid, how = identify(tr)
+        if vid and (tr["id"] != vid or (how == "plate" and tr["how"] != "plate")):
+            tr["id"], tr["how"] = vid, how
+            if how == "plate":
+                c_plates.labels(vid).inc()
+                st["vehicles"][vid]["plate_read"] = VEH[vid]["plate"]
+        if tr["id"] in VEH:
+            k = tr["id"]
+            vehicles[k]["seen"] = t
+            door["cycle_seen"].add(k)
+            v = st["vehicles"][k]
+            v.update(last_seen=t, spot=spot_of(frame, b) or v.get("spot"))
+            if tr["how"] in ("plate", "appearance"):
+                v["how"] = tr["how"]
+            if not v.get("home"):
+                arrive(k, tr["how"], t, frame, b)
+        name = VEH[tr["id"]]["nickname"] if tr["id"] in VEH else "vehicle"
+        tag = name + (f"  {VEH[tr['id']]['plate']}" if tr["how"] == "plate" and tr["id"] in VEH
+                      else ("  (appearance)" if tr["how"] == "appearance" else ("" if tr["id"] else "  identifying...")))
+        col = (48, 186, 120) if tr["id"] else (0, 200, 255)
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), col, 5)
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[0]) + 30 + 25 * len(tag), int(b[1]) + 54), col, -1)
+        cv2.putText(out, tag, (int(b[0]) + 12, int(b[1]) + 40), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (255, 255, 255), 3)
+    tracks[:] = [x for x in tracks if t - x.get("last", t) < 6]
+    cy = st["cycles"][0] if st["cycles"] else None
+    if is_open and cy and cy["closed"] is None and t - cy["opened"] > 180 and t - cy.get("settled", 0) > 60:
+        settle_cycle(t, frame, window=max(90, D["departure_window"])); cy["settled"] = t   # door left open
+    live["objects"] = dict(counts) | {"vehicles": len(vb)}
+    pp = (PARK * [w, h]).astype(np.int32)
+    cv2.polylines(out, [pp], True, (90, 200, 160) if is_open else (90, 90, 90), 2)
+    lbl = "DOOR OPEN" if is_open else ("DOOR CLOSED" if st["door"]["open"] is not None else "CALIBRATING")
+    cv2.rectangle(out, (w - 470, 18), (w - 18, 92), (48, 186, 120) if is_open else (60, 60, 200), -1)
+    cv2.putText(out, lbl, (w - 445, 72), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 4)
+    return out
+
+
+def worker():
+    while True:
+        cap = cv2.VideoCapture(URL, cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            live["up"] = False; g_up.set(0); time.sleep(3); continue
+        print("camera connected", flush=True)
+        last, t_win, n_win = 0.0, now(), 0
+        while True:
+            if not cap.grab():
+                break
+            t = now()
+            if t - last < 1.0 / S["detection"]["fps"]:
+                continue
+            last = t
+            ok, frame = cap.retrieve()
+            if not ok:
+                break
+            live["raw"] = frame
+            t0 = now()
+            try:
+                out = step(frame)
+            except Exception as e:  # keep the stream alive, show the error in the log
+                print("step error:", repr(e), flush=True); out = frame
+            dt = now() - t0
+            n_win += 1
+            if t - t_win >= 5:
+                live["fps"] = round(n_win / (t - t_win), 1); t_win, n_win = t, 0
+            live.update(up=True, ms=int(dt * 1000))
+            live["jpg"] = cv2.imencode(".jpg", cv2.resize(out, (1280, 720), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 68])[1].tobytes()
+            g_fps.set(live["fps"]); g_up.set(1); h_lat.observe(dt)
+        live["up"] = False; g_up.set(0); cap.release(); time.sleep(2)
+
+
+# ---------------------------------------------------------------- API
+def stats():
+    t = now()
+    keep = S["retention"]["list_rows"]
+    with slock:
+        d = st["door"]
+        vs = []
+        for k, cfg in VEH.items():
+            v = st["vehicles"][k]
+            vs.append({"id": k, "name": cfg["name"], "short": cfg["nickname"], "year": cfg["year"], "plate": cfg.get("plate"),
+                       "color": cfg["color"], "parks": cfg["parks"], "home": v.get("home"),
+                       "since": ts(v["since"], day=True) if v.get("since") else None, "for": fmt(t - v["since"]) if v.get("since") else None,
+                       "how": v.get("how"), "spot": v.get("spot"), "last_seen": ts(v["last_seen"], day=True) if v.get("last_seen") else None,
+                       "in_view": t - vehicles[k]["seen"] < 3})
+        nick = lambda k: VEH[k]["nickname"] if k in VEH else None
+        cyc = []
+        for c in st["cycles"][:keep]:
+            cyc.append({"id": c["id"], "close_snap": c.get("close_snap"), "opened": ts(c["opened"], day=True),
+                        "closed": ts(c["closed"]) if c["closed"] else None, "open_for": fmt((c["closed"] or t) - c["opened"]),
+                        "at_open": [nick(k) for k in c["at_open"] if nick(k)],
+                        "at_close": [nick(k) for k in (c["at_close"] or []) if nick(k)] if c["closed"] else None,
+                        "changes": [{"vehicle": nick(x["vehicle"]), "change": x["change"], "time": x["time"]} for x in c["changes"] if nick(x["vehicle"])]})
+        return {"site": SITE, "version": VERSION, "device": DEVNAME, "detector": "RT-DETR v2 R18", "ocr": "PP-OCR (RapidOCR)", "time": ts(t),
+                "date": datetime.datetime.fromtimestamp(t, TZ).strftime("%A %b %d"),
+                "camera": {"up": live["up"], "fps": live["fps"], "ms": live["ms"]},
+                "door": {"open": d["open"], "since": ts(d["since"], day=True) if d.get("since") else None,
+                         "for": fmt(t - d["since"]) if d.get("since") else None, "closed_score": door["closed_score"],
+                         "open_score": door["open_score"], "refs": {k: len(v) for k, v in refs.items()}},
+                "objects": live["objects"], "vehicles": vs, "cycles": cyc,
+                "sightings": [{k: v for k, v in s.items() if k != "t"} for s in st["sightings"][:keep]],
+                "events": [{k: v for k, v in e.items() if k != "t"} for e in st["events"][:keep]],
+                "people": {"enabled": bool(S["faces"].get("enabled")), "error": faces["error"], "embeddings": len(faces["names"]),
+                           "known": [{"name": n, "last_seen": ts(st["people_seen"][n], day=True) if st["people_seen"].get(n) else None,
+                                      "in_view": t - who["seen"].get(n, 0) < 4} for n in faces["people"]]},
+                "llm": bool(S["summary"].get("llm_url"))}
+
+
+def summary():
+    sm = S["summary"]
+    if not sm.get("llm_url"):
+        return {"error": "no LLM configured (Settings → Summary)"}
+    d = stats()
+    facts = {"time": d["date"] + " " + d["time"], "door": d["door"],
+             "vehicles": [{k: v[k] for k in ("name", "short", "home", "since", "for", "how")} for v in d["vehicles"]],
+             "door_cycles": d["cycles"][:10], "people_and_pets": d["sightings"][:12], "known_people": d["people"]["known"],
+             "events": [e["time"] + " " + e["text"] for e in d["events"][:30]]}
+    prompt = ("You write a short, friendly summary of a family garage for the homeowner. Use only the facts in the JSON. "
+              "Write 4 to 6 bullet points: which vehicles are home now and since when, who came and went today, how often the door "
+              "opened, people recognized by name and other people, and pets seen. Plain text, no headings, no markdown bold.\n\n" + json.dumps(facts))
+    body = {"model": sm.get("model") or "default", "messages": [{"role": "user", "content": prompt}], "max_tokens": 900, "temperature": 0.3}
+    req = urllib.request.Request(sm["llm_url"].rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=180))
+        return {"time": ts(), "model": sm.get("model"), "text": r["choices"][0]["message"]["content"].strip()}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def public_settings():
+    s = copy.deepcopy(S)
+    s["vehicles"] = [{k: v[k] for k in ("id", "nickname", "make", "model", "year", "color", "plate", "parks", "spot")} for v in VEH.values()]
+    host = re.sub(r"^\w+://(?:[^@/]*@)?", "", URL).split("/")[0]   # never show camera credentials
+    return {"settings": s, "camera": host, "event_kinds": EVENT_KINDS, "data_dir": DATA,
+            "sources": {"config_file": CONFIG_FILE if os.path.exists(CONFIG_FILE) else None, "saved": os.path.exists(SETTINGS_FILE)}}
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, ctype):
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
+
+    def jsend(self, code, obj):
+        self.send(code, json.dumps(obj, default=float).encode(), "application/json")
+
+    def page(self, name):
+        self.send(200, open(os.path.join(HERE, name), "rb").read(), "text/html; charset=utf-8")
+
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p == "/api/stats":
+            self.jsend(200, stats())
+        elif p == "/api/settings":
+            self.jsend(200, public_settings())
+        elif p == "/frame.jpg":
+            self.send(200, live["jpg"], "image/jpeg") if live["jpg"] else self.send(503, b"no frame", "text/plain")
+        elif p == "/raw.jpg":  # full-resolution camera frame (calibration, debugging)
+            raw = live.get("raw")
+            self.send(200, cv2.imencode(".jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes(), "image/jpeg") if raw is not None else self.send(503, b"no frame", "text/plain")
+        elif p == "/api/plates":
+            self.jsend(200, {"t": ts(plates["t"]) if plates["t"] else None, "passes": plates["n"], "items": plates["items"]})
+        elif p.startswith("/snap/"):
+            f = f"{DATA}/snaps/{int(re.sub(r'[^0-9]', '', p[6:]) or 0)}.jpg"
+            self.send(200, open(f, "rb").read(), "image/jpeg") if os.path.exists(f) else self.send(404, b"no snapshot", "text/plain")
+        elif p in ("/", "/index.html"):
+            self.page("index.html")
+        elif p in ("/settings", "/settings.html"):
+            self.page("settings.html")
+        elif p == "/healthz":
+            self.send(200, b"ok", "text/plain")
+        else:
+            self.send(404, b"not found", "text/plain")
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+    def do_POST(self):
+        p = self.path.split("?")[0]
+        if p == "/api/settings":
+            try:
+                new = deep_merge(DEFAULTS, self.body())
+                validate(new)
+                for i, v in enumerate(new["vehicles"]):
+                    normalize_vehicle(v, i)
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+                return self.jsend(400, {"ok": False, "error": str(e)})
+            tmp = SETTINGS_FILE + ".tmp"
+            json.dump(new, open(tmp, "w"), indent=2); os.replace(tmp, SETTINGS_FILE)
+            area_changed = new["areas"]["door"] != S["areas"]["door"]
+            faces_changed = new["faces"] != S["faces"]
+            with slock:
+                apply_settings(load_settings())
+            if area_changed:   # references were computed for the old door area
+                load_refs(); door["votes"].clear()
+            if faces_changed:
+                threading.Thread(target=load_faces, daemon=True).start()
+            print("settings saved", flush=True)
+            self.jsend(200, {"ok": True} | public_settings())
+        elif p == "/api/settings/reset":
+            if os.path.exists(SETTINGS_FILE):
+                os.replace(SETTINGS_FILE, SETTINGS_FILE + f".{int(now())}.bak")
+            with slock:
+                apply_settings(load_settings())
+            load_refs(); threading.Thread(target=load_faces, daemon=True).start()
+            self.jsend(200, {"ok": True} | public_settings())
+        elif p == "/api/faces/reload":
+            load_faces()
+            self.jsend(200, {"ok": not faces["error"], "error": faces["error"], "people": faces["people"], "embeddings": len(faces["names"])})
+        elif p == "/api/summary":
+            self.jsend(200, summary())
+        elif p == "/api/webhook/test":
+            if not S["notifications"].get("webhook_url"):
+                return self.jsend(400, {"ok": False, "error": "no webhook URL saved"})
+            notify({"t": now(), "time": ts(day=True), "kind": (S["notifications"]["events"] or ["door"])[0], "text": "Test notification from Garage Heimdall", "snap": None})
+            self.jsend(200, {"ok": True})
+        elif p in ("/api/door/open", "/api/door/closed"):  # calibration: label the current frame
+            lab = p.rsplit("/", 1)[1]
+            raw = live.get("raw")
+            if raw is None:
+                return self.jsend(503, {"ok": False, "error": "no frame"})
+            f = door_feat(raw)
+            cs, os_ = score(f, "closed"), score(f, "open")
+            if "force" not in self.path and ((lab == "open" and cs >= 0.7) or (lab == "closed" and os_ >= 0.7)):
+                return self.jsend(409, {"ok": False, "error": f"this frame looks {'closed' if lab == 'open' else 'open'} (match {max(cs, os_):.2f}); not saved"})
+            add_ref(lab, raw)
+            door["votes"].clear()
+            self.jsend(200, {"ok": True, "refs": {k: len(v) for k, v in refs.items()}})
+        else:
+            self.send(404, b"not found", "text/plain")
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGTERM, lambda *a: (save(), os._exit(0)))   # PID 1 in a container: exit cleanly on stop
+    apply_settings(load_settings())
+    load_refs()
+    for k in VEH:
+        g_home.labels(k).set(int(bool(st["vehicles"][k].get("home"))))
+    print(f"Garage Heimdall {VERSION} '{SITE}': RT-DETR on {DEVNAME}, vehicles {list(VEH)}", flush=True)
+    detect(np.zeros((720, 1280, 3), np.uint8)); ocr(np.zeros((64, 256, 3), np.uint8))
+    start_http_server(9100)
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=ocr_worker, daemon=True).start()
+    threading.Thread(target=faces_worker, daemon=True).start()
+    ThreadingHTTPServer(("", 8080), H).serve_forever()

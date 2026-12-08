@@ -1,0 +1,203 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Garage Heimdall</title>
+<style>
+ :root{--bg:#06201b;--panel:#0b2e27;--panel2:#0f3a32;--line:#1b4d43;--mint:#90ebcd;--green:#30ba78;--txt:#eaf7f2;--mut:#93bdb2;
+       --amber:#ffc65c;--red:#ff7a7a;--pink:#e78bff;--blue:#7cc8ff}
+ *{box-sizing:border-box}
+ body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,#0f4a3d 0%,transparent 60%),var(--bg);color:var(--txt);
+      font:17px/1.4 "SUSE","Helvetica Neue",Arial,sans-serif;min-height:100vh}
+ header{display:flex;align-items:center;gap:14px;padding:14px 26px;border-bottom:1px solid var(--line);
+        background:linear-gradient(90deg,#082a23,#0b3029 60%,#082a23)}
+ .logo{width:38px;height:38px;border-radius:9px;background:var(--green);display:grid;place-items:center;color:#06201b;font-weight:800;font-size:22px}
+ header h1{font-size:27px;margin:0;font-weight:700;letter-spacing:.3px}
+ header .sub{color:var(--mut);font-size:16px}
+ .badges{display:flex;gap:8px;margin-left:24px;flex-wrap:wrap}
+ .badge{background:#123f35;border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:14px;color:var(--mut)}
+ .badge b{color:var(--mint);font-weight:600}
+ #clock{margin-left:auto;text-align:right;font-variant-numeric:tabular-nums}
+ #clock .t{font-size:26px;color:var(--mint);font-weight:600}#clock .d{font-size:13px;color:var(--mut)}
+ main{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(360px,1fr);gap:18px;padding:18px 26px}
+ .card{background:linear-gradient(180deg,var(--panel),#09271f);border:1px solid var(--line);border-radius:14px;padding:14px 16px;
+       box-shadow:0 10px 30px rgba(0,0,0,.25)}
+ .card h3{margin:0 0 12px;font-size:15px;text-transform:uppercase;letter-spacing:1.4px;color:var(--mut);font-weight:600;display:flex;align-items:center;gap:8px}
+ .card h3 .r{margin-left:auto;text-transform:none;letter-spacing:0}
+ .live{position:relative;padding:0;overflow:hidden;align-self:start}
+ .live img{width:100%;display:block;aspect-ratio:16/9;background:#000;object-fit:cover}
+ .live .hud{position:absolute;left:14px;bottom:12px;display:flex;gap:8px}
+ .pill{background:rgba(6,32,27,.78);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:14px}
+ .rec{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff4d4d;margin-right:6px;animation:blink 1.4s infinite}
+ @keyframes blink{50%{opacity:.25}}
+ .live .counts{position:absolute;right:14px;bottom:12px;display:flex;gap:8px}
+ .side{display:flex;flex-direction:column;gap:18px}
+ /* door */
+ .door{display:flex;align-items:center;gap:18px}
+ .gd{width:110px;height:84px;border:4px solid #4f7d72;border-bottom:none;border-radius:8px 8px 0 0;position:relative;overflow:hidden;background:#0a1f1a}
+ .gd .panels{position:absolute;left:0;right:0;top:0;height:100%;transition:transform 1.2s cubic-bezier(.6,.05,.3,1);
+             background:repeating-linear-gradient(180deg,#5d8f83 0 17px,#3f6b60 17px 20px)}
+ .gd.open .panels{transform:translateY(-86%)}
+ .gd .car{position:absolute;bottom:6px;left:50%;transform:translateX(-50%);font-size:30px;opacity:0;transition:opacity .8s}
+ .gd.open .car{opacity:1}
+ .dstate{font-size:40px;font-weight:800;letter-spacing:1px}
+ .dstate.open{color:var(--green)}.dstate.closed{color:var(--amber)}
+ .dmeta{color:var(--mut);font-size:15px}
+ /* vehicles */
+ .veh{display:grid;grid-template-columns:8px 1fr auto;gap:12px;align-items:center;padding:11px 4px;border-bottom:1px solid #12392f}
+ .veh:last-child{border-bottom:0}
+ .veh .bar{width:8px;height:52px;border-radius:4px}
+ .veh .nm{font-size:19px;font-weight:700}
+ .veh .ln{font-size:14px;color:var(--mut)}
+ .plate{font-family:"SUSE Mono",ui-monospace,monospace;background:linear-gradient(180deg,#fbfbf4,#dcdcd0);color:#123;border-radius:4px;
+        padding:1px 7px;font-weight:800;font-size:14px;letter-spacing:1px;border:1px solid #9aa}
+ .st{font-weight:700;font-size:14px;border-radius:999px;padding:4px 12px;white-space:nowrap}
+ .st.home{background:rgba(48,186,120,.18);color:var(--green);border:1px solid rgba(48,186,120,.5)}
+ .st.away{background:rgba(255,198,92,.12);color:var(--amber);border:1px solid rgba(255,198,92,.4)}
+ .st.unk{background:#123f35;color:var(--mut);border:1px solid var(--line)}
+ .how{font-size:12px;color:var(--blue);border:1px solid #2b5a7a;border-radius:4px;padding:0 6px;margin-left:6px}
+ .inview{color:var(--green);font-size:12px;margin-left:6px}
+ .low{display:grid;grid-template-columns:1.35fr 1fr 1fr;gap:18px;padding:0 26px 22px}
+ /* cycles */
+ .cyc{display:grid;grid-template-columns:120px 1fr;gap:12px;padding:9px 0;border-bottom:1px solid #12392f}
+ .cyc:last-child{border-bottom:0}
+ .cyc img{width:120px;border-radius:7px;aspect-ratio:16/9;object-fit:cover}
+ .cyc .h{font-weight:700}.cyc .h .open{color:var(--green)}
+ .chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px;align-items:center;font-size:13px}
+ .chip{background:#123f35;border:1px solid var(--line);border-radius:5px;padding:1px 7px}
+ .chip.arr{border-color:rgba(48,186,120,.6);color:var(--green)}.chip.dep{border-color:rgba(255,198,92,.6);color:var(--amber)}
+ .arrow{color:var(--mut)}
+ /* sightings */
+ .gal{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+ .sg{position:relative;border-radius:9px;overflow:hidden;border:1px solid var(--line)}
+ .sg img{width:100%;display:block;aspect-ratio:16/9;object-fit:cover}
+ .sg .cap{position:absolute;left:0;right:0;bottom:0;padding:4px 8px;font-size:13px;background:linear-gradient(0deg,rgba(0,0,0,.8),transparent)}
+ .k-person{color:#ffb35c}.k-cat,.k-dog{color:var(--pink)}
+ .ev{font-size:14.5px}
+ .scroll{max-height:440px;overflow-y:auto;padding-right:6px;scrollbar-width:thin;scrollbar-color:#2b6b5c transparent}
+ .scroll::-webkit-scrollbar{width:8px}.scroll::-webkit-scrollbar-thumb{background:#2b6b5c;border-radius:4px}
+ .known{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+ .who{background:#123f35;border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:13px}
+ .who.on{border-color:var(--green);color:var(--green);box-shadow:0 0 0 2px rgba(48,186,120,.25)}
+ .who .ls{color:var(--mut);font-size:12px;margin-left:4px}
+ .k-name{color:#7fe0b0}
+ .ev div{padding:4px 0;border-bottom:1px solid #10352c;display:flex;gap:8px}
+ .ev .t{color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+ .ev .i{width:20px;text-align:center}
+ .muted{color:var(--mut);font-size:14px}
+ button{background:var(--green);color:#06201b;border:0;border-radius:8px;padding:6px 13px;font-size:14px;font-weight:700;cursor:pointer}
+ button.ghost{background:transparent;color:var(--mut);border:1px solid var(--line);font-weight:500}
+ #summary{white-space:pre-wrap;font-size:15px;display:none;margin-top:10px;background:var(--panel2);border-radius:9px;padding:10px 12px;border:1px solid var(--line)}
+ .gear{margin-left:18px;color:var(--mint);text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:7px 12px;font-size:14px}
+ .gear:hover{background:#123f35}
+ .calib{background:rgba(255,198,92,.12);border:1px solid rgba(255,198,92,.4);color:var(--amber);border-radius:8px;padding:8px 10px;font-size:14px;margin-top:10px;display:none}
+ footer{padding:0 26px 18px;color:var(--mut);font-size:13px;display:flex;gap:10px;align-items:center}
+ @media(max-width:1200px){main,.low{grid-template-columns:1fr}}
+</style></head><body>
+<header><div class="logo">H</div><div><h1 id="title">Garage</h1><div class="sub">Garage Heimdall · plates · door · people · pets, all on the edge box</div></div>
+ <div class="badges"><span class="badge">Detector <b id="model">-</b></span><span class="badge">Plates <b id="ocr">-</b></span>
+ <span class="badge">GPU <b id="device">-</b></span><span class="badge">Camera <b id="cam">-</b></span></div>
+ <div id="clock"><div class="t" id="time"></div><div class="d" id="date"></div></div><a class="gear" href="/settings" title="Settings">⚙ Settings</a></header>
+<main>
+ <div class="card live"><img id="live" alt="garage camera">
+  <div class="hud"><span class="pill"><span class="rec"></span>LIVE · Tapo C210</span><span class="pill" id="perf"></span></div>
+  <div class="counts" id="counts"></div></div>
+ <div class="side">
+  <div class="card"><h3>Garage door <span class="r muted" id="dscore"></span></h3>
+   <div class="door"><div class="gd" id="gd"><div class="panels"></div><div class="car">🚙</div></div>
+    <div><div class="dstate" id="dstate">-</div><div class="dmeta" id="dmeta"></div></div></div>
+   <div class="calib" id="calib">Not calibrated yet: with the door <b>closed</b>, press “This frame is CLOSED” at the bottom of the page; later, with the door <b>open</b>, press “This frame is OPEN”.</div></div>
+  <div class="card"><h3>Vehicles <span class="r muted" id="homecount"></span></h3><div id="veh"></div></div>
+  <div class="card"><h3>Summary <span class="r"><button id="btn-sum" onclick="summary()">Summarize today</button></span></h3>
+   <div class="muted" id="sumhint">Written by a local LLM on the same box, from the event log only.</div><div id="summary"></div></div>
+ </div>
+</main>
+<section class="low">
+ <div class="card"><h3>Door cycles <span class="r muted">who was home when it opened → when it closed</span></h3><div id="cycles" class="scroll"></div></div>
+ <div class="card"><h3>People &amp; pets <span class="r muted" id="ppsrc"></span></h3><div class="known" id="known"></div><div class="muted" style="margin:-4px 0 10px"><span id="facecount"></span> <button class="ghost" onclick="reloadFaces()">Refresh faces</button></div><div class="scroll"><div class="gal" id="gal"></div></div></div>
+ <div class="card"><h3>Events</h3><div class="ev scroll" id="events"></div></div>
+</section>
+<footer>Door calibration: <button class="ghost" onclick="label('open')">This frame is OPEN</button>
+ <button class="ghost" onclick="label('closed')">This frame is CLOSED</button><span id="refs"></span></footer>
+<script>
+const $ = id => document.getElementById(id);
+const ICON = {door:'🚪', arrival:'🟢', departure:'🟠', absent:'⚪', person:'🧍', pet:'🐈', face:'🙂'};
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+async function summary(){
+  const r = $('summary'); r.style.display = 'block'; r.textContent = 'Writing the summary…';
+  try { const d = await (await fetch('/api/summary', {method:'POST'})).json(); r.textContent = d.error ? 'Summary unavailable: ' + d.error : d.text; }
+  catch(e){ r.textContent = 'Summary unavailable'; }
+}
+async function reloadFaces(){
+  $('facecount').textContent = 'refreshing…';
+  const d = await (await fetch('/api/faces/reload', {method:'POST'})).json();
+  $('facecount').textContent = d.ok ? `${d.embeddings} face samples · ${d.people.join(', ')}` : ('refresh failed: ' + d.error);
+}
+async function label(l){
+  if (!confirm(`Teach the app that the garage door is ${l.toUpperCase()} in the current frame?`)) return;
+  const d = await (await fetch('/api/door/' + l, {method:'POST'})).json();
+  $('refs').textContent = d.ok ? `saved · references: ${d.refs.open} open, ${d.refs.closed} closed` : (d.error || 'no frame yet');
+}
+let lastCyc = '', lastGal = '';
+async function tick(){
+  try{
+    const d = await (await fetch('/api/stats')).json();
+    $('title').textContent = d.site; $('model').textContent = d.detector; $('ocr').textContent = d.ocr; $('device').textContent = d.device;
+    $('time').textContent = d.time; $('date').textContent = d.date;
+    $('cam').textContent = d.camera.up ? 'online' : 'offline';
+    $('perf').textContent = d.camera.up ? `${d.camera.fps} fps · ${d.camera.ms} ms/frame` : 'reconnecting…';
+    const o = d.objects || {};
+    $('counts').innerHTML = [['🚙','vehicles',o.vehicles],['🧍','person',o.person],['🐈','cat',o.cat],['🐕','dog',o.dog]]
+      .filter(x => x[2]).map(x => `<span class="pill">${x[0]} ${x[2]} ${x[1]}</span>`).join('');
+    const dr = d.door, open = dr.open;
+    $('gd').classList.toggle('open', !!open);
+    $('dstate').textContent = open == null ? 'CALIBRATING' : open ? 'OPEN' : 'CLOSED';
+    $('calib').style.display = (dr.refs.closed === 0 || (open == null && dr.refs.open === 0)) ? 'block' : 'none';
+    $('dstate').className = 'dstate ' + (open ? 'open' : 'closed');
+    $('dmeta').textContent = dr.since ? `since ${dr.since} · ${dr.for}` : 'watching the door…';
+    $('dscore').textContent = `closed-match ${dr.closed_score} · refs ${dr.refs.open}/${dr.refs.closed}`;
+    let home = 0;
+    if (!d.vehicles.length) $('veh').innerHTML = '<div class="muted">No vehicles yet. Add them in <a href="/settings" style="color:var(--mint)">Settings</a>.</div>';
+    else $('veh').innerHTML = d.vehicles.map(v => { if (v.home) home++;
+      const st = v.home == null ? '<span class="st unk">unknown</span>' : v.home ? '<span class="st home">HOME</span>' : '<span class="st away">AWAY</span>';
+      const how = v.how ? `<span class="how">${v.how === 'plate' ? 'by plate' : 'by appearance'}</span>` : '';
+      return `<div class="veh"><div class="bar" style="background:${v.color}"></div><div>
+        <div class="nm">${esc(v.short)} <span class="muted" style="font-weight:400">${esc([v.year, v.name !== v.short ? v.name : ''].filter(Boolean).join(' '))}</span>${v.in_view ? '<span class="inview">● in view</span>' : ''}</div>
+        <div class="ln">${v.plate ? '<span class="plate">' + esc(v.plate) + '</span> ' : '<span class="muted">no plate registered · </span>'}${v.parks === 'nose-in' ? 'parks nose-in' : 'backs in'}${how}</div>
+        <div class="ln">${v.since ? (v.home ? 'home since ' : 'left ') + v.since + ' · ' + v.for : 'not seen yet'}</div></div>${st}</div>`; }).join('');
+    $('homecount').textContent = `${home} of ${d.vehicles.length} home`;
+    const ck = JSON.stringify(d.cycles);
+    if (ck !== lastCyc){ lastCyc = ck;
+      $('cycles').innerHTML = d.cycles.map(c => `<div class="cyc"><img src="/snap/${c.close_snap || c.id}.jpg">
+        <div><div class="h">${c.opened} → ${c.closed ? c.closed : '<span class="open">open now</span>'} <span class="muted">· ${c.open_for}</span></div>
+        <div class="chips"><span class="muted">at open</span>${c.at_open.map(x => `<span class="chip">${esc(x)}</span>`).join('') || '<span class="muted">none</span>'}
+          <span class="arrow">→</span><span class="muted">at close</span>${c.at_close ? (c.at_close.map(x => `<span class="chip">${esc(x)}</span>`).join('') || '<span class="muted">none</span>') : '<span class="muted">…</span>'}</div>
+        <div class="chips">${c.changes.map(x => `<span class="chip ${x.change === 'arrived' ? 'arr' : 'dep'}">${esc(x.vehicle)} ${x.change} ${x.time}</span>`).join('')}</div></div></div>`).join('')
+        || '<div class="muted">No door cycles yet</div>'; }
+    const gk = d.sightings.map(s => s.id + (s.name || '')).join(',');
+    if (gk !== lastGal){ lastGal = gk;
+      $('gal').innerHTML = d.sightings.map(s => `<div class="sg"><img src="/snap/${s.id}.jpg" loading="lazy">
+        <div class="cap">${s.name ? '<b class="k-name">' + esc(s.name) + '</b>' : '<b class="k-' + s.kind + '">' + (s.count > 1 ? s.count + ' ' : '') + s.kind + (s.count > 1 ? 's' : '') + '</b>'} · ${s.time}</div></div>`).join('')
+        || '<div class="muted">Nobody yet. Cats welcome.</div>'; }
+    const ek = d.events.length + (d.events[0] ? d.events[0].time + d.events[0].text : '');
+    if (ek !== window._ek) { window._ek = ek; $('events').innerHTML = d.events.map(e => `<div><span class="i">${ICON[e.kind] || '•'}</span><span class="t">${e.time}</span><span>${esc(e.text)}</span></div>`).join(''); }
+    const pk = d.people || {known: []};
+    if (!$('facecount').textContent.includes('·') && !$('facecount').textContent.includes('…')) $('facecount').textContent = (pk.embeddings || 0) + ' face samples';
+    $('ppsrc').textContent = !pk.enabled ? 'face recognition off' : (pk.error ? 'face list unavailable' : (pk.known.length ? 'face recognition on' : ''));
+    $('known').innerHTML = pk.known.map(k => `<span class="who ${k.in_view ? 'on' : ''}">🙂 ${esc(k.name)}<span class="ls">${k.in_view ? 'here now' : (k.last_seen ? k.last_seen : 'not seen yet')}</span></span>`).join('');
+    if (!d.llm){ $('btn-sum').disabled = true; $('sumhint').textContent = 'No LLM configured.'; }
+  }catch(e){}
+}
+tick(); setInterval(tick, 1000);
+// live view: fetch one frame at a time and swap only fully loaded frames (works in every browser, never goes black)
+let liveUrl = null, liveFails = 0;
+async function nextFrame(){
+  try{
+    const r = await fetch('/frame.jpg?t=' + Date.now(), {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    const url = URL.createObjectURL(await r.blob());
+    const img = new Image();
+    img.onload = () => { $('live').src = url; if (liveUrl) URL.revokeObjectURL(liveUrl); liveUrl = url; liveFails = 0; setTimeout(nextFrame, 150); };
+    img.onerror = () => { URL.revokeObjectURL(url); setTimeout(nextFrame, 500); };
+    img.src = url;
+  }catch(e){ liveFails++; setTimeout(nextFrame, Math.min(5000, 500 * liveFails)); }
+}
+nextFrame();
+</script></body></html>

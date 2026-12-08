@@ -1,0 +1,202 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Garage Heimdall · Settings</title>
+<style>
+ :root{--bg:#06201b;--panel:#0b2e27;--panel2:#0f3a32;--line:#1b4d43;--mint:#90ebcd;--green:#30ba78;--txt:#eaf7f2;--mut:#93bdb2;--amber:#ffc65c;--red:#ff7a7a}
+ *{box-sizing:border-box}
+ body{margin:0;background:radial-gradient(1200px 600px at 15% -10%,#0f4a3d 0%,transparent 60%),var(--bg);color:var(--txt);font:16px/1.45 "SUSE","Helvetica Neue",Arial,sans-serif}
+ header{display:flex;align-items:center;gap:14px;padding:14px 26px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,#082a23,#0b3029 60%,#082a23);position:sticky;top:0;z-index:5}
+ .logo{width:38px;height:38px;border-radius:9px;background:var(--green);display:grid;place-items:center;color:#06201b;font-weight:800;font-size:22px}
+ header h1{font-size:24px;margin:0}
+ header a{color:var(--mint);text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:7px 12px;font-size:14px}
+ header .sp{margin-left:auto;display:flex;gap:10px;align-items:center}
+ main{max-width:1180px;margin:0 auto;padding:18px 26px 60px;display:grid;gap:18px}
+ .card{background:linear-gradient(180deg,var(--panel),#09271f);border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+ .card h2{margin:0 0 4px;font-size:15px;text-transform:uppercase;letter-spacing:1.4px;color:var(--mut)}
+ .card p.help{margin:0 0 12px;color:var(--mut);font-size:14px}
+ label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mut)}
+ input,select,textarea{background:#082a23;color:var(--txt);border:1px solid var(--line);border-radius:7px;padding:7px 9px;font:inherit;font-size:15px}
+ input[type=color]{padding:2px;height:36px;width:48px}
+ input[type=checkbox]{width:18px;height:18px;accent-color:var(--green)}
+ .row{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));align-items:end}
+ .chk{flex-direction:row;align-items:center;gap:8px;color:var(--txt);font-size:15px}
+ table{width:100%;border-collapse:collapse}
+ th{font-size:12px;color:var(--mut);text-align:left;font-weight:500;padding:4px}
+ td{padding:4px;vertical-align:middle}
+ td input,td select{width:100%}
+ button{background:var(--green);color:#06201b;border:0;border-radius:8px;padding:8px 14px;font-size:14px;font-weight:700;cursor:pointer}
+ button.ghost{background:transparent;color:var(--mut);border:1px solid var(--line);font-weight:500}
+ button.del{background:transparent;color:var(--red);border:1px solid #6b2b2b;padding:6px 10px}
+ .areas{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:16px}
+ .canvas-wrap{position:relative;border-radius:10px;overflow:hidden;border:1px solid var(--line);background:#000;aspect-ratio:16/9}
+ .canvas-wrap img,.canvas-wrap canvas{position:absolute;inset:0;width:100%;height:100%}
+ canvas{cursor:crosshair}
+ .seg{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+ .seg button{background:#123f35;color:var(--txt);border:1px solid var(--line);font-weight:500}
+ .seg button.on{background:var(--green);color:#06201b}
+ .msg{position:fixed;right:22px;bottom:22px;padding:12px 16px;border-radius:10px;font-weight:600;display:none;max-width:520px;z-index:9}
+ .msg.ok{background:#1d6b4b;color:#eafff4}.msg.err{background:#7a2626;color:#fff}
+ .muted{color:var(--mut);font-size:13px}
+ code{background:#082a23;border:1px solid var(--line);border-radius:4px;padding:0 5px}
+</style></head><body>
+<header><div class="logo">H</div><h1>Settings</h1><span class="muted" id="src"></span>
+ <div class="sp"><button class="ghost" onclick="resetAll()">Reset to config file</button><button onclick="save()">Save</button><a href="/">← Back to garage</a></div></header>
+<main>
+ <section class="card"><h2>General</h2><p class="help">Name shown in the header and the timezone used for every timestamp. Camera: <code id="cam"></code> (set with the <code>CAMERA_URL</code> environment variable / Kubernetes Secret, never stored here).</p>
+  <div class="row"><label>Site name<input id="site_name"></label><label>Timezone (IANA)<input id="site_tz" placeholder="America/New_York"></label></div></section>
+
+ <section class="card"><h2>Vehicles</h2>
+  <p class="help">One row per household vehicle. <b>Plate</b> is matched even when one character is misread (O/0/Q/D, 1/I …), and a unique half of the plate is enough at night.
+   Vehicles that <b>park nose-in</b> (rear plate not visible to the camera, or no plate) are identified by appearance and their usual spot. Only one nose-in vehicle without a plate can be told apart reliably.</p>
+  <table><thead><tr><th>Nickname</th><th>Year</th><th>Make</th><th>Model</th><th>Plate</th><th>Parks</th><th>Usual spot</th><th>Color</th><th></th></tr></thead><tbody id="vrows"></tbody></table>
+  <div style="margin-top:10px"><button class="ghost" onclick="addVehicle()">+ Add vehicle</button></div></section>
+
+ <section class="card"><h2>Camera areas</h2>
+  <p class="help">Draw on the live frame. <b>Door</b>: the door opening only (compared with the open/closed references; changing it re-scores them, so re-calibrate afterwards).
+   <b>Parking</b>: where vehicles stand when the door is open; it is split into equal spots, left to right.</p>
+  <div class="areas"><div><div class="seg"><button id="m-door" class="on" onclick="mode('door')">Door area</button><button id="m-parking" onclick="mode('parking')">Parking area</button>
+    <button class="ghost" onclick="refreshFrame()">↻ New frame</button></div>
+    <div class="canvas-wrap"><img id="frame" alt="camera frame"><canvas id="cv" width="1280" height="720"></canvas></div></div>
+   <div><label>Spots (left to right, comma separated)<input id="spots" placeholder="left, right"></label>
+    <p class="muted">Door <code id="door_v"></code><br>Parking <code id="park_v"></code></p>
+    <p class="muted">Tip: open the door before drawing the parking area so you can see where the vehicles stand.</p></div></div></section>
+
+ <section class="card"><h2>Detection</h2><p class="help">What to watch for and how sensitive to be.</p>
+  <div class="row"><label class="chk"><input type="checkbox" id="d_people"> People</label><label class="chk"><input type="checkbox" id="d_cats"> Cats</label><label class="chk"><input type="checkbox" id="d_dogs"> Dogs</label></div>
+  <div class="row" style="margin-top:10px">
+   <label>Frames per second<input type="number" id="d_fps" min="1" max="15" step="1"></label>
+   <label>People/pet confidence<input type="number" id="d_pth" min="0.1" max="0.95" step="0.05"></label>
+   <label>Vehicle confidence<input type="number" id="d_vth" min="0.1" max="0.95" step="0.05"></label>
+   <label>Person cooldown (s)<input type="number" id="d_pcd" min="5" max="3600"></label>
+   <label>Pet cooldown (s)<input type="number" id="d_petcd" min="5" max="3600"></label>
+   <label>Frames before a sighting<input type="number" id="d_minf" min="1" max="20"></label>
+   <label>Departure window (s)<input type="number" id="d_dep" min="10" max="600"></label></div>
+  <p class="muted">Departure window: a vehicle that was home and is not seen during this long before the door closes is logged as left.</p></section>
+
+ <section class="card"><h2>Face recognition</h2><p class="help">Optional. Matches faces against a Qdrant collection of SFace (128-D) embeddings with a <code>name</code> payload, for example the faces a Reachy Mini robot has enrolled. Nothing is enrolled from here.</p>
+  <div class="row"><label class="chk"><input type="checkbox" id="f_on"> Enabled</label>
+   <label>Qdrant URL<input id="f_url" placeholder="http://qdrant:6333"></label><label>Collection<input id="f_col"></label>
+   <label>Match threshold (cosine)<input type="number" id="f_th" min="0.2" max="0.9" step="0.01"></label>
+   <label>Smallest face (px)<input type="number" id="f_min" min="16" max="200"></label></div>
+  <label style="margin-top:10px">Name fixes (one per line: <code>enrolled name = shown name</code>)<textarea id="f_alias" rows="2"></textarea></label></section>
+
+ <section class="card"><h2>Summary</h2><p class="help">Optional. Any OpenAI-compatible chat endpoint (vLLM, llama.cpp, Ollama, LiteLLM …) writes the “Summarize today” text from the event log.</p>
+  <div class="row"><label>Base URL (…/v1)<input id="s_url" placeholder="http://llm:8080/v1"></label><label>Model<input id="s_model"></label></div></section>
+
+ <section class="card"><h2>Notifications</h2><p class="help">Optional. Each selected event is POSTed as JSON to the webhook (Home Assistant, ntfy, n8n, Slack workflow …).</p>
+  <div class="row"><label>Webhook URL<input id="n_url" placeholder="https://…"></label><label>Public URL of this app (for snapshot links)<input id="n_pub" placeholder="http://garage.local:30808"></label></div>
+  <div class="row" id="n_kinds" style="margin-top:10px"></div>
+  <div style="margin-top:10px"><button class="ghost" onclick="testHook()">Send test notification</button> <span class="muted">(save first)</span></div></section>
+
+ <section class="card"><h2>Retention</h2><div class="row">
+  <label>Rows per list on the main page<input type="number" id="r_rows" min="5" max="100"></label>
+  <label>Events kept<input type="number" id="r_events" min="50" max="5000"></label>
+  <label>Snapshots kept<input type="number" id="r_snaps" min="50" max="20000"></label></div>
+  <p class="muted">Data directory: <code id="datadir"></code></p></section>
+</main>
+<div class="msg" id="msg"></div>
+<script>
+const $ = id => document.getElementById(id);
+let S = null, KINDS = [], areaMode = 'door';
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function toast(t, ok = true){ const m = $('msg'); m.textContent = t; m.className = 'msg ' + (ok ? 'ok' : 'err'); m.style.display = 'block'; clearTimeout(window._mt); window._mt = setTimeout(() => m.style.display = 'none', ok ? 2500 : 8000); }
+function spotOptions(sel){ return ['<option value="">any</option>'].concat(spotList().map(s => `<option ${s === sel ? 'selected' : ''}>${esc(s)}</option>`)).join(''); }
+function spotList(){ return $('spots').value.split(',').map(s => s.trim()).filter(Boolean); }
+function vrow(v = {}){
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td><input class="v-nick" value="${esc(v.nickname)}" placeholder="Silverado"></td><td><input class="v-year" value="${esc(v.year)}" placeholder="2025" style="width:70px"></td>
+   <td><input class="v-make" value="${esc(v.make)}" placeholder="Chevrolet"></td><td><input class="v-model" value="${esc(v.model)}" placeholder="Silverado EV"></td>
+   <td><input class="v-plate" value="${esc(v.plate)}" placeholder="ABC 123" style="text-transform:uppercase"></td>
+   <td><select class="v-parks"><option value="back-in" ${v.parks !== 'nose-in' ? 'selected' : ''}>backs in</option><option value="nose-in" ${v.parks === 'nose-in' ? 'selected' : ''}>nose in</option></select></td>
+   <td><select class="v-spot">${spotOptions(v.spot)}</select></td><td><input type="color" class="v-color" value="${v.color || '#7f9cb8'}"></td>
+   <td><button class="del" onclick="this.closest('tr').remove()">✕</button></td>`;
+  tr.dataset.id = v.id || '';
+  $('vrows').appendChild(tr);
+}
+function addVehicle(){ vrow({parks: 'back-in'}); }
+function fill(d){
+  S = d.settings; KINDS = d.event_kinds;
+  $('cam').textContent = d.camera; $('datadir').textContent = d.data_dir;
+  $('src').textContent = (d.sources.saved ? 'saved settings' : 'defaults') + (d.sources.config_file ? ' + ' + d.sources.config_file : '');
+  $('site_name').value = S.site.name; $('site_tz').value = S.site.timezone;
+  $('spots').value = S.areas.spots.join(', ');
+  $('vrows').innerHTML = ''; S.vehicles.forEach(vrow);
+  const D = S.detection;
+  $('d_people').checked = D.people; $('d_cats').checked = D.cats; $('d_dogs').checked = D.dogs;
+  $('d_fps').value = D.fps; $('d_pth').value = D.person_threshold; $('d_vth').value = D.vehicle_threshold; $('d_pcd').value = D.person_cooldown;
+  $('d_petcd').value = D.pet_cooldown; $('d_minf').value = D.min_frames; $('d_dep').value = D.departure_window;
+  const F = S.faces;
+  $('f_on').checked = F.enabled; $('f_url').value = F.qdrant_url || ''; $('f_col').value = F.collection; $('f_th').value = F.threshold; $('f_min').value = F.min_face_px;
+  $('f_alias').value = Object.entries(F.aliases || {}).map(([a, b]) => `${a} = ${b}`).join('\n');
+  $('s_url').value = S.summary.llm_url || ''; $('s_model').value = S.summary.model || '';
+  $('n_url').value = S.notifications.webhook_url || ''; $('n_pub').value = S.notifications.public_url || '';
+  $('n_kinds').innerHTML = KINDS.map(k => `<label class="chk"><input type="checkbox" class="n-kind" value="${k}" ${S.notifications.events.includes(k) ? 'checked' : ''}> ${k}</label>`).join('');
+  $('r_rows').value = S.retention.list_rows; $('r_events').value = S.retention.events; $('r_snaps').value = S.retention.snapshots;
+  draw();
+}
+function collect(){
+  const num = id => Number($(id).value);
+  const aliases = {};
+  $('f_alias').value.split('\n').forEach(l => { const [a, b] = l.split('=').map(x => (x || '').trim()); if (a && b) aliases[a] = b; });
+  return {
+    site: {name: $('site_name').value.trim() || 'Garage', timezone: $('site_tz').value.trim()},
+    vehicles: [...$('vrows').querySelectorAll('tr')].map(tr => ({
+      nickname: tr.querySelector('.v-nick').value.trim(), year: tr.querySelector('.v-year').value.trim(),
+      make: tr.querySelector('.v-make').value.trim(), model: tr.querySelector('.v-model').value.trim(),
+      plate: tr.querySelector('.v-plate').value.trim().toUpperCase() || null, parks: tr.querySelector('.v-parks').value,
+      spot: tr.querySelector('.v-spot').value || null, color: tr.querySelector('.v-color').value, ...(tr.dataset.id ? {id: tr.dataset.id} : {})
+    })).filter(v => v.nickname || v.model || v.plate),
+    areas: {door: S.areas.door.map(x => +x.toFixed(3)), parking: S.areas.parking.map(x => +x.toFixed(3)), spots: spotList()},
+    detection: {fps: num('d_fps'), people: $('d_people').checked, cats: $('d_cats').checked, dogs: $('d_dogs').checked,
+      person_threshold: num('d_pth'), vehicle_threshold: num('d_vth'), person_cooldown: num('d_pcd'), pet_cooldown: num('d_petcd'),
+      departure_window: num('d_dep'), min_frames: num('d_minf')},
+    faces: {enabled: $('f_on').checked, qdrant_url: $('f_url').value.trim(), collection: $('f_col').value.trim() || 'face_embeddings',
+      threshold: num('f_th'), min_face_px: num('f_min'), aliases, refresh_seconds: S.faces.refresh_seconds || 120},
+    summary: {llm_url: $('s_url').value.trim(), model: $('s_model').value.trim()},
+    notifications: {webhook_url: $('n_url').value.trim(), public_url: $('n_pub').value.trim(), events: [...document.querySelectorAll('.n-kind:checked')].map(x => x.value)},
+    retention: {list_rows: num('r_rows'), events: num('r_events'), snapshots: num('r_snaps')}
+  };
+}
+async function save(){
+  const r = await fetch('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(collect())});
+  const d = await r.json();
+  if (d.ok){ fill(d); toast('Saved and applied'); } else toast('Not saved: ' + d.error, false);
+}
+async function resetAll(){
+  if (!confirm('Discard the settings saved from this page and go back to the config file / defaults?')) return;
+  const d = await (await fetch('/api/settings/reset', {method: 'POST'})).json(); fill(d); toast('Reset');
+}
+async function testHook(){ const d = await (await fetch('/api/webhook/test', {method: 'POST'})).json(); toast(d.ok ? 'Test sent' : d.error, d.ok); }
+// ---- area editor
+const cv = $('cv'), ctx = cv.getContext('2d');
+function mode(m){ areaMode = m; $('m-door').classList.toggle('on', m === 'door'); $('m-parking').classList.toggle('on', m === 'parking'); draw(); }
+function refreshFrame(){ $('frame').src = '/raw.jpg?t=' + Date.now(); }
+function rect(r, col, label, dashed){
+  const [x1, y1, x2, y2] = [r[0] * cv.width, r[1] * cv.height, r[2] * cv.width, r[3] * cv.height];
+  ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 4; if (dashed) ctx.setLineDash([12, 8]);
+  ctx.fillStyle = col + '22'; ctx.fillRect(x1, y1, x2 - x1, y2 - y1); ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+  ctx.setLineDash([]); ctx.fillStyle = col; ctx.font = 'bold 28px Arial'; ctx.fillText(label, x1 + 8, y1 + 32); ctx.restore();
+}
+function draw(){
+  if (!S) return;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const p = S.areas.parking, n = Math.max(1, spotList().length);
+  rect(p, '#30ba78', 'parking', areaMode !== 'parking');
+  ctx.save(); ctx.strokeStyle = '#30ba78'; ctx.lineWidth = 2; ctx.setLineDash([6, 6]); ctx.fillStyle = '#90ebcd'; ctx.font = '22px Arial';
+  spotList().forEach((s, i) => { const x = (p[0] + (p[2] - p[0]) * i / n) * cv.width; if (i) { ctx.beginPath(); ctx.moveTo(x, p[1] * cv.height); ctx.lineTo(x, p[3] * cv.height); ctx.stroke(); }
+    ctx.fillText(s, x + 10, p[3] * cv.height - 12); });
+  ctx.restore();
+  rect(S.areas.door, '#ffc65c', 'door', areaMode !== 'door');
+  $('door_v').textContent = JSON.stringify(S.areas.door.map(x => +x.toFixed(3)));
+  $('park_v').textContent = JSON.stringify(S.areas.parking.map(x => +x.toFixed(3)));
+}
+let drag = null;
+function pos(e){ const b = cv.getBoundingClientRect(); const t = e.touches ? e.touches[0] : e;
+  return [Math.min(1, Math.max(0, (t.clientX - b.left) / b.width)), Math.min(1, Math.max(0, (t.clientY - b.top) / b.height))]; }
+cv.addEventListener('pointerdown', e => { drag = pos(e); cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => { if (!drag) return; const q = pos(e);
+  const r = [Math.min(drag[0], q[0]), Math.min(drag[1], q[1]), Math.max(drag[0], q[0]), Math.max(drag[1], q[1])];
+  if (r[2] - r[0] > 0.02 && r[3] - r[1] > 0.02) { S.areas[areaMode] = r; draw(); } });
+cv.addEventListener('pointerup', () => drag = null);
+$('spots').addEventListener('input', () => { draw(); document.querySelectorAll('.v-spot').forEach(s => { const v = s.value; s.innerHTML = spotOptions(v); }); });
+fetch('/api/settings').then(r => r.json()).then(fill); refreshFrame();
+</script></body></html>
