@@ -103,7 +103,7 @@ function spotOptions(sel){ return ['<option value="">any</option>'].concat(spotL
 function spotList(){ return $('spots').value.split(',').map(s => s.trim()).filter(Boolean); }
 function vrow(v = {}){
   const tr = document.createElement('tr');
-  tr.innerHTML = `<td><input class="v-nick" value="${esc(v.nickname)}" placeholder="Silverado"></td><td><input class="v-year" value="${esc(v.year)}" placeholder="2025" style="width:70px"></td>
+  tr.innerHTML = `<td><input class="v-nick" value="${esc(v.nickname)}" placeholder="Silverado"></td><td><input class="v-year" value="${esc(v.year)}" placeholder="year" style="width:70px"></td>
    <td><input class="v-make" value="${esc(v.make)}" placeholder="Chevrolet"></td><td><input class="v-model" value="${esc(v.model)}" placeholder="Silverado EV"></td>
    <td><input class="v-plate" value="${esc(v.plate)}" placeholder="ABC 123" style="text-transform:uppercase"></td>
    <td><select class="v-parks"><option value="back-in" ${v.parks !== 'nose-in' ? 'selected' : ''}>backs in</option><option value="nose-in" ${v.parks === 'nose-in' ? 'selected' : ''}>nose in</option></select></td>
@@ -170,17 +170,17 @@ async function testHook(){ const d = await (await fetch('/api/webhook/test', {me
 const cv = $('cv'), ctx = cv.getContext('2d');
 function mode(m){ areaMode = m; $('m-door').classList.toggle('on', m === 'door'); $('m-parking').classList.toggle('on', m === 'parking'); draw(); }
 function refreshFrame(){ $('frame').src = '/raw.jpg?t=' + Date.now(); }
-function rect(r, col, label, dashed){
+function rect(r, col, label, dashed, bottom){
   const [x1, y1, x2, y2] = [r[0] * cv.width, r[1] * cv.height, r[2] * cv.width, r[3] * cv.height];
   ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 4; if (dashed) ctx.setLineDash([12, 8]);
   ctx.fillStyle = col + '22'; ctx.fillRect(x1, y1, x2 - x1, y2 - y1); ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-  ctx.setLineDash([]); ctx.fillStyle = col; ctx.font = 'bold 28px Arial'; ctx.fillText(label, x1 + 8, y1 + 32); ctx.restore();
+  ctx.setLineDash([]); ctx.fillStyle = col; ctx.font = 'bold 28px Arial'; ctx.fillText(label, x1 + 8, bottom ? y2 - 44 : y1 + 32); ctx.restore();
 }
 function draw(){
   if (!S) return;
   ctx.clearRect(0, 0, cv.width, cv.height);
   const p = S.areas.parking, n = Math.max(1, spotList().length);
-  rect(p, '#30ba78', 'parking', areaMode !== 'parking');
+  rect(p, '#30ba78', 'parking', areaMode !== 'parking', true);
   ctx.save(); ctx.strokeStyle = '#30ba78'; ctx.lineWidth = 2; ctx.setLineDash([6, 6]); ctx.fillStyle = '#90ebcd'; ctx.font = '22px Arial';
   spotList().forEach((s, i) => { const x = (p[0] + (p[2] - p[0]) * i / n) * cv.width; if (i) { ctx.beginPath(); ctx.moveTo(x, p[1] * cv.height); ctx.lineTo(x, p[3] * cv.height); ctx.stroke(); }
     ctx.fillText(s, x + 10, p[3] * cv.height - 12); });

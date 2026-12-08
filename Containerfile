@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir --index-url ${TORCH_INDEX} torch torchvision
 COPY app/requirements.txt /tmp/requirements.txt
 # rapidocr pulls the GUI build of OpenCV; replace it with the headless one (no X11/GL libraries in the image)
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && \
-    pip uninstall -y opencv-python && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.10" && \
+    pip uninstall -y opencv-python && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless==5.1.0.95" && \
     python3 -c "from rapidocr_onnxruntime import RapidOCR; RapidOCR()"
 
 # Models, baked in so the container runs offline:

@@ -50,15 +50,15 @@ More detail: [docs/architecture.md](docs/architecture.md).
 | Component | Version | License | Used for |
 |---|---|---|---|
 | SUSE BCI Python base image | 3.13 | SUSE BCI EULA (freely redistributable) | container base |
-| PyTorch + torchvision | ROCm, CUDA or CPU wheels | BSD-3 | running RT-DETR |
-| 🤗 Transformers | ≥ 4.50 | Apache-2.0 | RT-DETR v2 loader / post-processing |
+| PyTorch + torchvision | 2.11 / 0.26 (ROCm 7.13, CUDA or CPU wheels) | BSD-3 | running RT-DETR |
+| 🤗 Transformers | 5.25 (tested) | Apache-2.0 | RT-DETR v2 loader / post-processing |
 | RT-DETR v2 R18 weights (`PekingU/rtdetr_v2_r18vd`) | – | Apache-2.0 | vehicles, people, pets (COCO) |
-| RapidOCR (`rapidocr-onnxruntime`) + PP-OCR models | ≥ 1.3 | Apache-2.0 | plate text detection and recognition |
-| ONNX Runtime | (pulled by RapidOCR) | MIT | OCR inference |
-| OpenCV (`opencv-python-headless`) | ≥ 4.10 (5.x OK) | Apache-2.0 | RTSP decode, image ops, YuNet/SFace runtime |
+| RapidOCR (`rapidocr-onnxruntime`) + PP-OCR models | 1.2.3 (newer releases need Python < 3.13) | Apache-2.0 | plate text detection and recognition |
+| ONNX Runtime | 1.32 | MIT | OCR inference |
+| OpenCV (`opencv-python-headless`) | 5.1 (tested; ≥ 4.10 has the face APIs) | Apache-2.0 | RTSP decode, image ops, YuNet/SFace runtime |
 | YuNet face detector (OpenCV Zoo) | 2023mar | MIT | face detection |
 | SFace face recogniser (OpenCV Zoo) | 2021dec | Apache-2.0 | 128-D face embeddings |
-| prometheus-client | ≥ 0.20 | Apache-2.0 | `/metrics` |
+| prometheus-client | 0.26 | Apache-2.0 | `/metrics` |
 | NumPy, Pillow, tzdata | – | BSD / HPND / Apache-2.0 | – |
 
 The models are baked into the image at build time, so the container runs offline.
@@ -191,7 +191,7 @@ Video, plates, faces and snapshots stay on the box, in `DATA_DIR`. Face recognit
 app/heimdall.py          the application (single file: pipeline, state, API)
 app/index.html           dashboard
 app/settings.html        settings page
-app/requirements.txt     Python dependencies (PyTorch installed separately)
+app/requirements.txt     pinned Python dependencies (PyTorch installed separately)
 Containerfile            SUSE BCI Python image, ROCm / CUDA / CPU via build args
 config/                  example config (copy to heimdall.json for a real install)
 deploy/kubernetes/       namespace, Deployment + PVC, Service (NodePort 30808), kustomization, Secret example
