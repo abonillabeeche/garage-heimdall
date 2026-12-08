@@ -119,7 +119,7 @@ function vrow(v = {}){
 }
 function prow(p){
   const tr = document.createElement('tr');
-  tr.innerHTML = `<td><input class="p-name" value="${(p.name || '').replace(/"/g, '&quot;')}" placeholder="Fauna"></td>
+  tr.innerHTML = `<td><input class="p-name" value="${(p.name || '').replace(/"/g, '&quot;')}" placeholder="Whiskers"></td>
     <td><select class="p-sp"><option value="cat">cat</option><option value="dog">dog</option></select></td>
     <td><label class="chk"><input type="checkbox" class="p-white" ${p.white_markings ? 'checked' : ''}> white face / paws</label></td>
     <td><button class="ghost" onclick="this.closest('tr').remove()">✕</button></td>`;

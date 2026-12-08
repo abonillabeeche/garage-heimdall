@@ -60,7 +60,7 @@ DEFAULTS = {
                   "person_cooldown": 60, "pet_cooldown": 90, "departure_window": 30, "min_frames": 3},
     "faces": {"enabled": bool(os.environ.get("QDRANT_URL")), "qdrant_url": os.environ.get("QDRANT_URL", ""),
               "collection": "face_embeddings", "threshold": 0.40, "min_face_px": 36, "aliases": {}, "refresh_seconds": 120},
-    "pets": [],   # [{"name": "Fauna", "species": "cat", "white_markings": false}, ...] for best-effort naming in colour frames
+    "pets": [],   # [{"name": "Whiskers", "species": "cat", "white_markings": false}, ...] for best-effort naming in colour frames
     "summary": {"llm_url": os.environ.get("LLM_URL", ""), "model": os.environ.get("LLM_MODEL", "")},
     "notifications": {"webhook_url": "", "events": ["arrival", "departure", "face"], "public_url": ""},
     "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500},
