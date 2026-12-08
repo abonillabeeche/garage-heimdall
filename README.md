@@ -174,6 +174,22 @@ Settings come from three layers, each overriding the previous one:
 - `garage_sightings_total{kind}`, `garage_faces_recognized_total{person}`
 - `garage_detector_fps`, `garage_inference_seconds`, `garage_camera_up`, `garage_model_info`
 
+## Resource usage (measured)
+
+Measured over 60 s on the reference box (AMD Ryzen AI Max+ 395, Radeon 8060S, 128 GB unified memory), with a Tapo C210 main stream (2304×1296), 5 fps analysis, face recognition on and one dashboard open:
+
+| Resource | Usage | Notes |
+|---|---|---|
+| CPU | **~0.4 cores** (of 32) | decoding, OCR (ONNX Runtime on CPU), face embeddings |
+| RAM | **~3.5–4.3 GiB** | PyTorch/ROCm runtime + models; steady, no growth over hours |
+| GPU | **~6 % busy** | RT-DETR v2 R18, ~28 ms per frame |
+| Network in | **~1.4 Mbit/s** (~15 GB/day) | the camera's RTSP stream (VBR: ~1.1 Mbit/s for a static night scene, more with daytime motion) |
+| Network out | **~5 Mbit/s per open dashboard**, ~0 when nobody watches | the live view polls ~6 JPEG frames/s (~100 KB each); the rest is a 1 s JSON poll |
+| Disk | a few MB | snapshots are ~60 KB each, capped by `retention.snapshots` (800 ≈ 50 MB); `state.json` stays small |
+| LLM | only on "Summarize today" | one request, ~16 s with gpt-oss-120b on llama.cpp on the same box; nothing runs in the background |
+
+On a Wi-Fi camera, the RTSP stream is the main constant load on the network. The dashboard's live view only costs bandwidth while a browser tab is open.
+
 ## Privacy
 
 Video, plates, faces and snapshots stay on the box, in `DATA_DIR`. Face recognition only **reads** embeddings from your own Qdrant. The summary sends the event log text (no images) to the LLM endpoint you configure, so use a local one. The camera password lives only in `CAMERA_URL`. Don't commit `config/heimdall.json` (it's git-ignored) if it holds real plates.
