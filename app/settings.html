@@ -90,7 +90,8 @@
  <section class="card"><h2>Retention</h2><div class="row">
   <label>Rows per list on the main page<input type="number" id="r_rows" min="5" max="100"></label>
   <label>Events kept<input type="number" id="r_events" min="50" max="5000"></label>
-  <label>Snapshots kept<input type="number" id="r_snaps" min="50" max="20000"></label></div>
+  <label>Snapshots kept<input type="number" id="r_snaps" min="50" max="20000"></label>
+  <label>Captured frames kept<input type="number" id="r_caps" min="10" max="10000"></label></div>
   <p class="muted">Data directory: <code id="datadir"></code></p></section>
 </main>
 <div class="msg" id="msg"></div>
@@ -130,7 +131,7 @@ function fill(d){
   $('s_url').value = S.summary.llm_url || ''; $('s_model').value = S.summary.model || '';
   $('n_url').value = S.notifications.webhook_url || ''; $('n_pub').value = S.notifications.public_url || '';
   $('n_kinds').innerHTML = KINDS.map(k => `<label class="chk"><input type="checkbox" class="n-kind" value="${k}" ${S.notifications.events.includes(k) ? 'checked' : ''}> ${k}</label>`).join('');
-  $('r_rows').value = S.retention.list_rows; $('r_events').value = S.retention.events; $('r_snaps').value = S.retention.snapshots;
+  $('r_rows').value = S.retention.list_rows; $('r_events').value = S.retention.events; $('r_snaps').value = S.retention.snapshots; $('r_caps').value = S.retention.captures || 500;
   draw();
 }
 function collect(){
@@ -153,7 +154,7 @@ function collect(){
       threshold: num('f_th'), min_face_px: num('f_min'), aliases, refresh_seconds: S.faces.refresh_seconds || 120},
     summary: {llm_url: $('s_url').value.trim(), model: $('s_model').value.trim()},
     notifications: {webhook_url: $('n_url').value.trim(), public_url: $('n_pub').value.trim(), events: [...document.querySelectorAll('.n-kind:checked')].map(x => x.value)},
-    retention: {list_rows: num('r_rows'), events: num('r_events'), snapshots: num('r_snaps')}
+    retention: {list_rows: num('r_rows'), events: num('r_events'), snapshots: num('r_snaps'), captures: num('r_caps')}
   };
 }
 async function save(){

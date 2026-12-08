@@ -27,6 +27,17 @@
  .pill{background:rgba(6,32,27,.78);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:14px}
  .rec{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff4d4d;margin-right:6px;animation:blink 1.4s infinite}
  @keyframes blink{50%{opacity:.25}}
+ .capbtn{position:absolute;right:14px;bottom:14px;background:rgba(48,186,120,.92);color:#06201b;font-weight:800;border-radius:999px;padding:8px 16px;font-size:15px;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+ .capbtn:active{transform:scale(.97)}
+ .flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .35s}
+ .caps{padding:0 26px 22px}
+ .capgal{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;max-height:520px;overflow-y:auto}
+ .cap{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#09271f}
+ .cap img{width:100%;display:block;aspect-ratio:16/9;object-fit:cover;cursor:zoom-in}
+ .cap .m{padding:6px 9px;font-size:13px}
+ .cap .m .n{color:var(--txt)}
+ .cap .m a{color:var(--mint);text-decoration:none;margin-right:10px}
+ .cap .m .x{float:right;color:var(--red);cursor:pointer}
  .live .counts{position:absolute;right:14px;bottom:12px;display:flex;gap:8px}
  .side{display:flex;flex-direction:column;gap:18px}
  /* door */
@@ -98,7 +109,8 @@
 <main>
  <div class="card live"><img id="live" alt="garage camera">
   <div class="hud"><span class="pill"><span class="rec"></span>LIVE · Tapo C210</span><span class="pill" id="perf"></span></div>
-  <div class="counts" id="counts"></div></div>
+  <div class="counts" id="counts"></div>
+  <button class="capbtn" onclick="captureFrame()" title="Save this frame for review later">📸 Capture frame!</button><div class="flash" id="flash"></div></div>
  <div class="side">
   <div class="card"><h3>Garage door <span class="r muted" id="dscore"></span></h3>
    <div class="door"><div class="gd" id="gd"><div class="panels"></div><div class="car">🚙</div></div>
@@ -114,11 +126,38 @@
  <div class="card"><h3>People &amp; pets <span class="r muted" id="ppsrc"></span></h3><div class="known" id="known"></div><div class="muted" style="margin:-4px 0 10px"><span id="facecount"></span> <button class="ghost" onclick="reloadFaces()">Refresh faces</button></div><div class="scroll"><div class="gal" id="gal"></div></div></div>
  <div class="card"><h3>Events</h3><div class="ev scroll" id="events"></div></div>
 </section>
+<section class="caps"><div class="card"><h3>Captured frames <span class="r muted">saved full-resolution for review later · <span id="capcount"></span></span></h3>
+ <div class="capgal" id="capgal"></div></div></section>
 <footer>Door calibration: <button class="ghost" onclick="label('open')">This frame is OPEN</button>
  <button class="ghost" onclick="label('closed')">This frame is CLOSED</button><span id="refs"></span></footer>
 <script>
 const $ = id => document.getElementById(id);
-const ICON = {door:'🚪', arrival:'🟢', departure:'🟠', absent:'⚪', person:'🧍', pet:'🐈', face:'🙂'};
+const ICON = {door:'🚪', arrival:'🟢', departure:'🟠', absent:'⚪', person:'🧍', pet:'🐈', face:'🙂', capture:'📸'};
+async function captureFrame(){
+  const note = prompt('Capture this frame. Optional note (what should we look at later?):', '');
+  if (note === null) return;
+  const f = $('flash'); f.style.transition = 'none'; f.style.opacity = .8; requestAnimationFrame(() => { f.style.transition = 'opacity .5s'; f.style.opacity = 0; });
+  const d = await (await fetch('/api/capture', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({note})})).json();
+  if (!d.ok) alert('Not captured: ' + d.error);
+  loadCaptures();
+}
+async function delCapture(id){
+  if (!confirm('Delete capture ' + id + '?')) return;
+  await fetch('/api/captures/delete', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})});
+  loadCaptures();
+}
+async function loadCaptures(){
+  try{
+    const d = await (await fetch('/api/captures')).json();
+    $('capcount').textContent = d.captures.length + ' saved';
+    $('capgal').innerHTML = d.captures.map(c => `<div class="cap"><img loading="lazy" src="/captures/${c.id}.jpg" onclick="window.open('/captures/${c.id}-raw.jpg')" title="open full resolution">
+      <div class="m"><b>${esc(c.time)}</b> <span class="muted">${c.door.open ? 'door open' : (c.door.open === false ? 'door closed' : '')}</span><span class="x" onclick="delCapture('${c.id}')">✕</span>
+      <div class="n">${esc(c.note) || '<span class="muted">no note</span>'}</div>
+      <a href="/captures/${c.id}-raw.jpg" target="_blank">full-res ${esc(c.resolution)}</a><a href="/captures/${c.id}.json" target="_blank">details</a></div></div>`).join('')
+      || '<div class="muted">Nothing captured yet. Press “📸 Capture frame!” on the live view.</div>';
+  }catch(e){}
+}
+loadCaptures();
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function summary(){
   const r = $('summary'); r.style.display = 'block'; r.textContent = 'Writing the summary…';

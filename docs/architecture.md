@@ -36,5 +36,6 @@ Plates are reduced to letters and digits, then mapped through a confusion table 
 | `settings.json` | settings saved from the UI (`.bak` copies on reset) |
 | `door/open/*.jpg`, `door/closed/*.jpg` | labelled reference frames (full resolution) |
 | `snaps/*.jpg` | event snapshots (640×360), pruned to `retention.snapshots` |
+| `captures/<id>{-raw.jpg,.jpg,.json}` | frames saved with "Capture frame!" (full-res, annotated, metadata), pruned to `retention.captures` |
 
 A SIGTERM handler saves the state and exits immediately (the process is PID 1 in the container).

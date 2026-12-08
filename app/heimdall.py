@@ -34,7 +34,8 @@ URL = os.environ.get("CAMERA_URL", "rtsp://localhost:8554/garage")
 DATA = os.environ.get("DATA_DIR", "/data")
 CONFIG_FILE = os.environ.get("HEIMDALL_CONFIG", "/config/heimdall.json")
 SETTINGS_FILE = f"{DATA}/settings.json"
-for d in ("snaps", "door/open", "door/closed"):
+CAP_DIR = f"{DATA}/captures"
+for d in ("snaps", "door/open", "door/closed", "captures"):
     os.makedirs(f"{DATA}/{d}", exist_ok=True)
 
 # ---------------------------------------------------------------- settings
@@ -48,9 +49,9 @@ DEFAULTS = {
               "collection": "face_embeddings", "threshold": 0.40, "min_face_px": 36, "aliases": {}, "refresh_seconds": 120},
     "summary": {"llm_url": os.environ.get("LLM_URL", ""), "model": os.environ.get("LLM_MODEL", "")},
     "notifications": {"webhook_url": "", "events": ["arrival", "departure", "face"], "public_url": ""},
-    "retention": {"list_rows": 20, "events": 300, "snapshots": 800},
+    "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500},
 }
-EVENT_KINDS = ["door", "arrival", "departure", "absent", "person", "pet", "face"]
+EVENT_KINDS = ["door", "arrival", "departure", "absent", "person", "pet", "face", "capture"]
 COLORS = ["#7f9cb8", "#e0b25c", "#5cc4e0", "#d97ab8", "#8fd36b", "#f08a5d"]
 
 
@@ -798,6 +799,44 @@ def worker():
         live["up"] = False; g_up.set(0); cap.release(); time.sleep(2)
 
 
+# ---------------------------------------------------------------- captures ("Capture frame!")
+def capture(note=""):
+    """Save the current full-resolution frame, the annotated view and what Heimdall knew at that moment."""
+    raw, ann = live.get("raw"), live.get("jpg")
+    if raw is None:
+        raise RuntimeError("no camera frame yet")
+    t = now()
+    cid = datetime.datetime.fromtimestamp(t, TZ).strftime("%Y%m%d-%H%M%S")
+    if os.path.exists(f"{CAP_DIR}/{cid}.json"):
+        cid += f"-{int(t * 1000) % 1000:03d}"
+    cv2.imwrite(f"{CAP_DIR}/{cid}-raw.jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if ann:
+        open(f"{CAP_DIR}/{cid}.jpg", "wb").write(ann)
+    with slock:
+        meta = {"id": cid, "t": t, "time": ts(t, day=True), "date": datetime.datetime.fromtimestamp(t, TZ).strftime("%Y-%m-%d"),
+                "note": str(note)[:500], "resolution": f"{raw.shape[1]}x{raw.shape[0]}",
+                "door": {"open": st["door"]["open"], "closed_score": door["closed_score"], "open_score": door["open_score"], "dark": door["dark"]},
+                "objects": live.get("objects", {}), "plates": [{"text": i["text"], "vehicle": i["vid"]} for i in plates["items"]] if st["door"]["open"] else [],
+                "vehicles_home": [VEH[k]["nickname"] for k in at_home()],
+                "people_in_view": [n for n, ts_ in who["seen"].items() if t - ts_ < 4]}
+    json.dump(meta, open(f"{CAP_DIR}/{cid}.json", "w"), indent=2)
+    for old in sorted(glob.glob(f"{CAP_DIR}/*.json"))[:-S["retention"].get("captures", 500)]:
+        for f in glob.glob(old[:-5] + "*"):
+            os.remove(f)
+    event("capture", f"Frame captured{': ' + meta['note'] if meta['note'] else ''}", capture=cid)
+    return meta
+
+
+def captures(limit=100):
+    out = []
+    for f in sorted(glob.glob(f"{CAP_DIR}/*.json"), reverse=True)[:limit]:
+        try:
+            out.append(json.load(open(f)))
+        except Exception:
+            pass
+    return out
+
+
 # ---------------------------------------------------------------- API
 def stats():
     t = now()
@@ -892,6 +931,15 @@ class H(BaseHTTPRequestHandler):
             self.send(200, cv2.imencode(".jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes(), "image/jpeg") if raw is not None else self.send(503, b"no frame", "text/plain")
         elif p == "/api/plates":
             self.jsend(200, {"t": ts(plates["t"]) if plates["t"] else None, "passes": plates["n"], "items": plates["items"]})
+        elif p == "/api/captures":
+            self.jsend(200, {"captures": captures()})
+        elif p.startswith("/captures/"):
+            name = os.path.basename(p)
+            f = f"{CAP_DIR}/{name}"
+            if re.fullmatch(r"[0-9-]+(-raw)?\.(jpg|json)", name) and os.path.exists(f):
+                self.send(200, open(f, "rb").read(), "image/jpeg" if name.endswith(".jpg") else "application/json")
+            else:
+                self.send(404, b"no capture", "text/plain")
         elif p.startswith("/snap/"):
             f = f"{DATA}/snaps/{int(re.sub(r'[^0-9]', '', p[6:]) or 0)}.jpg"
             self.send(200, open(f, "rb").read(), "image/jpeg") if os.path.exists(f) else self.send(404, b"no snapshot", "text/plain")
@@ -937,6 +985,18 @@ class H(BaseHTTPRequestHandler):
                 apply_settings(load_settings())
             load_refs(); threading.Thread(target=load_faces, daemon=True).start()
             self.jsend(200, {"ok": True} | public_settings())
+        elif p == "/api/capture":
+            try:
+                self.jsend(200, {"ok": True, "capture": capture((self.body() or {}).get("note", ""))})
+            except (RuntimeError, json.JSONDecodeError) as e:
+                self.jsend(503, {"ok": False, "error": str(e)})
+        elif p == "/api/captures/delete":
+            cid = str((self.body() or {}).get("id", ""))
+            if not re.fullmatch(r"[0-9-]+", cid):
+                return self.jsend(400, {"ok": False, "error": "bad id"})
+            for f in glob.glob(f"{CAP_DIR}/{cid}.*") + glob.glob(f"{CAP_DIR}/{cid}-raw.jpg"):
+                os.remove(f)
+            self.jsend(200, {"ok": True})
         elif p == "/api/faces/reload":
             load_faces()
             self.jsend(200, {"ok": not faces["error"], "error": faces["error"], "people": faces["people"], "embeddings": len(faces["names"])})

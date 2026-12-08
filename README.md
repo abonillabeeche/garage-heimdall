@@ -8,6 +8,7 @@ A garage watcher for a single IP camera, running on your own edge box. It keeps 
 - **People and pets:** person, cat and dog sightings with snapshots. Optional **face recognition** against a Qdrant collection, for example the people a Reachy Mini robot has enrolled.
 - **A daily summary** written by any OpenAI-compatible LLM. Optional.
 - **Webhook notifications** for the events you pick: Home Assistant, ntfy, n8n and so on. Optional.
+- **📸 Capture frame!** One click saves the current frame at full resolution, plus the annotated view and what Heimdall knew at that moment (door state, objects, vehicles home, people in view) and an optional note, so you can review it later.
 
 Everything runs locally: video, plates and faces never leave the box. It has a dark web dashboard, a settings page and Prometheus metrics.
 
@@ -136,7 +137,7 @@ Settings come from three layers, each overriding the previous one:
 | `faces` | `enabled`, `qdrant_url`, `collection`, `threshold` (cosine, default 0.40), `min_face_px`, `aliases` (`{"enrolled": "shown"}`), `refresh_seconds` | face recognition |
 | `summary` | `llm_url` (…/v1), `model` | daily summary |
 | `notifications` | `webhook_url`, `public_url`, `events` (`door`, `arrival`, `departure`, `absent`, `person`, `pet`, `face`) | webhook |
-| `retention` | `list_rows`, `events`, `snapshots` | how much history to keep |
+| `retention` | `list_rows`, `events`, `snapshots`, `captures` | how much history to keep (captures default to 500) |
 
 **Environment variables**
 
@@ -150,6 +151,16 @@ Settings come from three layers, each overriding the previous one:
 | `DOOR_VOTES` | `12` | frames that must agree before the door state flips |
 | `NOPLATE_FRAMES`, `NOPLATE_OCR` | `30`, `10` | evidence needed to name a nose-in vehicle |
 
+## Captured frames
+
+Press **📸 Capture frame!** on the live view (or `POST /api/capture`) to keep a frame for later: a missed plate, a wrong door state, a new pet. Each capture is stored in `DATA_DIR/captures/` as three files named after the local time, e.g. `20261207-220132`:
+
+- `<id>-raw.jpg`: the full-resolution camera frame (2304×1296 on a Tapo C210), useful for re-running OCR or detection offline;
+- `<id>.jpg`: the annotated 1280×720 view as the dashboard showed it;
+- `<id>.json`: time, your note, door state and match scores, object counts, plates read (door open only), vehicles home, people recognised in view.
+
+The dashboard lists them under **Captured frames** with links to the full image and the details; ✕ deletes one. A `capture` event is logged (and can be sent as a webhook). The oldest captures are pruned beyond `retention.captures`.
+
 ## Web UI and API
 
 - `/`: the dashboard (live view, door, vehicles, summary, door cycles, people & pets, events).
@@ -158,6 +169,8 @@ Settings come from three layers, each overriding the previous one:
 - `GET/POST /api/settings`, `POST /api/settings/reset`: read or save settings (validated; errors come back as `400` with a message).
 - `POST /api/door/open|closed`: label the current frame. It's refused when the frame clearly shows the opposite; add `?force=1` to override.
 - `POST /api/faces/reload`, `POST /api/summary`, `POST /api/webhook/test`.
+- `POST /api/capture` with `{"note": "..."}`: save the current frame. `GET /api/captures` lists them (newest first, with metadata); `POST /api/captures/delete` with `{"id": "..."}` removes one.
+- `GET /captures/<id>-raw.jpg` (full resolution), `GET /captures/<id>.jpg` (annotated view), `GET /captures/<id>.json` (metadata).
 - `GET /frame.jpg` (annotated, 1280×720), `GET /raw.jpg` (full resolution), `GET /snap/<id>.jpg`, `GET /api/plates` (latest OCR pass), `GET /healthz`.
 
 **Webhook payload**
@@ -185,7 +198,7 @@ Measured over 60 s on the reference box (AMD Ryzen AI Max+ 395, Radeon 8060S, 12
 | GPU | **~6 % busy** | RT-DETR v2 R18, ~28 ms per frame |
 | Network in | **~1.4 Mbit/s** (~15 GB/day) | the camera's RTSP stream (VBR: ~1.1 Mbit/s for a static night scene, more with daytime motion) |
 | Network out | **~5 Mbit/s per open dashboard**, ~0 when nobody watches | the live view polls ~6 JPEG frames/s (~100 KB each); the rest is a 1 s JSON poll |
-| Disk | a few MB | snapshots are ~60 KB each, capped by `retention.snapshots` (800 ≈ 50 MB); `state.json` stays small |
+| Disk | a few MB | snapshots are ~60 KB each, capped by `retention.snapshots` (800 ≈ 50 MB); `state.json` stays small; each captured frame is ~0.6 MB (full-res + annotated), capped by `retention.captures` |
 | LLM | only on "Summarize today" | one request, ~16 s with gpt-oss-120b on llama.cpp on the same box; nothing runs in the background |
 
 On a Wi-Fi camera, the RTSP stream is the main constant load on the network. The dashboard's live view only costs bandwidth while a browser tab is open.

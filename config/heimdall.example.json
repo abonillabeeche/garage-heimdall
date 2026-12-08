@@ -12,5 +12,5 @@
             "min_face_px": 36, "aliases": {}},
   "summary": {"llm_url": "", "model": ""},
   "notifications": {"webhook_url": "", "public_url": "", "events": ["arrival", "departure", "face"]},
-  "retention": {"list_rows": 20, "events": 300, "snapshots": 800}
+  "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500}
 }
