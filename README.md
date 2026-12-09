@@ -7,7 +7,7 @@ A garage watcher for a single IP camera, running on your own edge box. It keeps 
 - **Door cycles:** who was home when the door opened and when it closed, and who arrived or left in between.
 - **People and pets:** person, cat and dog sightings with snapshots. Optional **face recognition** against a Qdrant collection, for example the people a Reachy Mini robot has enrolled.
 - **A daily summary** written by any OpenAI-compatible LLM. Optional.
-- **Webhook notifications** for the events you pick: Home Assistant, ntfy, n8n and so on. Optional.
+- **Webhook notifications** for the events you pick: Home Assistant, ntfy, n8n, or a Reachy Mini robot that says them out loud. Optional.
 - **📸 Capture frame!** One click saves the current frame at full resolution, plus the annotated view and what Heimdall knew at that moment (door state, objects, vehicles home, people in view) and an optional note, so you can review it later.
 
 Everything runs locally: video, plates and faces never leave the box. It has a dark web dashboard, a settings page and Prometheus metrics.
@@ -200,6 +200,8 @@ The dashboard lists them under **Captured frames** with links to the full image 
  "text": "Pickup left after 11h 05m at home", "vehicle": "pickup", "snap": 812,
  "snapshot_url": "http://garage.local:30808/snap/812.jpg"}
 ```
+
+**Spoken announcements:** point the webhook at the [Reachy announcer](https://github.com/abonillabeeche/reachy-mini-selfhosted-realtime/tree/main/robot/announcer) and a Reachy Mini robot says the events out loud ("The garage door is opening.", "There is a cat in the garage."), using local Kokoro TTS. It has cooldowns, quiet hours and mute.
 
 **Prometheus metrics (`:9100`)**
 - `garage_door_open`, `garage_door_closed_score`, `garage_door_cycles_total`
