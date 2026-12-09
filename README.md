@@ -3,7 +3,7 @@
 A garage watcher for a single IP camera, running on your own edge box. It keeps track of:
 
 - **The garage door:** open or closed, when, and for how long.
-- **Vehicles:** which household vehicles are home, identified by **licence plate**, or by appearance for vehicles that park nose-in with no plate in view.
+- **Vehicles:** which household vehicles are home, identified by **licence plate**, or by their **learned look** when no plate is in view (parked nose-in, or facing the camera).
 - **Door cycles:** who was home when the door opened and when it closed, and who arrived or left in between.
 - **People and pets:** person, cat and dog sightings with snapshots. Optional **face recognition** against a Qdrant collection, for example the people a Reachy Mini robot has enrolled.
 - **A daily summary** written by any OpenAI-compatible LLM. Optional.
@@ -28,7 +28,7 @@ Everything runs locally: video, plates and faces never leave the box. It has a d
 | What | How |
 |---|---|
 | Door state | The door area is compared with labelled reference frames (edge-map similarity), with ~2.5 s of hysteresis. Dark frames (lights going off, the camera switching to infrared) count as "uncertain". Closed references are learned automatically; **open references only come from the calibration buttons**, because an open door can look like anything. |
-| Vehicles | Only while the door is open: RT-DETR finds vehicle boxes in the parking area (class-agnostic, since big EVs flip between car, truck and bus). A background loop finds text boxes in the whole parking area, zooms in and runs OCR; vehicles still without a plate read get a second pass on their own crop with a contrast boost (CLAHE), which catches small or far plates such as a truck parked out on the driveway. A read matches a vehicle if the whole plate is right except one wrong, missing or extra character (O/0/Q/D, 1/I, 8/B, a state logo read as a letter …), or a 3-character half is unique among your plates. It must be read on at least 2 frames. |
+| Vehicles | Only while the door is open: RT-DETR finds vehicle boxes in the parking area (class-agnostic, since big EVs flip between car, truck and bus). A background loop finds text boxes in the whole parking area, zooms in and runs OCR; vehicles still without a plate read get a second pass on their own crop every 1.5 s, with a contrast boost (CLAHE) and a plain retry, which catches small or far plates such as a truck parked out on the driveway. A read matches a vehicle if the whole plate is right except one wrong, missing or extra character (O/0/Q/D, 1/I, 8/B, a state logo read as a letter …), or a 3-character half is unique among your plates. It must be read on at least 2 frames. A vehicle **with no plate in view** (nose-in, or simply facing the camera: many states have no front plate) is named by its **learned look**, see [Vehicle appearance](#vehicle-appearance). A vehicle keeps its name and plate votes when its box jumps (someone walking past). |
 | Nose-in vehicles | A vehicle whose plate the camera can't see is identified by appearance: in view for 6+ s, 10+ OCR passes, and no plate-like text (3+ letters/digits) on it. An unreadable plate still shows up as text, so a back-in vehicle at night isn't mistaken for it. Its usual spot breaks ties. |
 | Home / away | Settled per door cycle. A vehicle seen while the door is open is home. When the door closes, a home vehicle not seen in the last *departure window* seconds has left, unless something still occupies its spot. No away decisions are made during a cycle where the door still looked closed. |
 | People and pets | Person, cat and dog boxes anywhere in the frame. One label per object, at least *N* consecutive frames, and a cooldown per kind. With only cats (or only dogs) enabled, the detector's cat/dog mix-ups are read as your species. A pet box that keeps coming back to the exact same place (a fan, a bag: 15+ detections over 45 s, `STATIC_PET_SECONDS`, gaps of up to 2 minutes allowed since the detector flickers) is ignored as an object for 6 hours, so a napping cat isn't ignored for good. The same goes for a person box that stays near pixel-identical for 120 s (`STATIC_PERSON_SECONDS`), such as a seat headrest; a real person standing still moves enough not to trigger it. **Not a person/pet** on the dashboard ignores a spot at once and permanently. Pets listed under `pets` get a best-guess name in colour frames from their white markings. |
@@ -152,11 +152,22 @@ Settings come from three layers, each overriding the previous one:
 | `QDRANT_URL`, `LLM_URL`, `LLM_MODEL` | – | defaults for the faces and summary settings |
 | `MODEL_PATH`, `FACE_MODELS` | `/models/…` | model locations (baked into the image) |
 | `DOOR_VOTES` | `12` | frames that must agree before the door state flips |
-| `NOPLATE_FRAMES`, `NOPLATE_OCR` | `30`, `10` | evidence needed to name a nose-in vehicle |
+| `NOPLATE_FRAMES`, `NOPLATE_OCR` | `30`, `10` | evidence (frames, OCR passes without text) before a vehicle with no plate in view can be named by elimination |
+| `APPEAR_MIN`, `APPEAR_MARGIN`, `APPEAR_REFS`, `APPEAR_EVERY` | `0.86`, `0.04`, `40`, `1.0` | naming by look: minimum score, lead over the next vehicle, references kept per vehicle, seconds between embeddings of one vehicle |
 | `STATIC_PET_SECONDS`, `STATIC_PERSON_SECONDS` | `45`, `120` | a pet / person box that stays put this long is ignored as an object (for 6 h) |
 | `PET_WHITE_RATIO` | `0.12` | white-fur share above which a pet is the one with white markings |
 | `OCR_THREADS` | `4` | CPU threads for plate OCR (onnxruntime would otherwise take every core) |
-| `OCR_INTERVAL`, `VEH_OCR_INTERVAL` | `0.7`, `3` | seconds between plate OCR passes, and between per-vehicle passes, while the door is open |
+| `OCR_INTERVAL`, `VEH_OCR_INTERVAL` | `0.7`, `1.5` | seconds between plate OCR passes, and between per-vehicle passes, while the door is open |
+
+## Vehicle appearance
+
+Plates name a vehicle from behind. From the front (no front plate in many states) Heimdall uses each vehicle's **look**: an embedding from the detector's own backbone (RT-DETR, mean-pooled) of a grey, contrast-normalised crop, so daylight colour and night infrared compare. Each vehicle keeps up to `APPEAR_REFS` (40) reference looks in `DATA_DIR/appearance.json`, learned three ways:
+
+- **Automatically:** once per visit, when a vehicle is named by its plate.
+- **"This is …"** under **In view now** on the dashboard: names a vehicle in view right now and keeps its look. Use it once in daylight and once at night for a vehicle that is always seen from the front.
+- **From a captured frame:** `POST /api/appearance/learn` with `{"capture", "box": [x1,y1,x2,y2], "vehicle"}` (full-resolution pixels). `"dry_run": true` only returns the scores.
+
+A vehicle in view is named by look when its best score reaches `APPEAR_MIN` (0.86) **and** beats every other candidate by `APPEAR_MARGIN` (0.04), and only once every vehicle that could be in view has references (a vehicle never seen can't be ruled out). A vehicle already home keeps its spot unless its look clearly says otherwise. Without references, a vehicle with no plate in view is named by elimination only when it is the one registered vehicle not in view. Similar body styles (two pickups) can score close, so a plate still decides between them. **In view now** shows the scores (`looks like: …`).
 
 ## Captured frames
 
@@ -174,6 +185,7 @@ The dashboard lists them under **Captured frames** with links to the full image 
 - `/settings`: the settings page.
 - `GET /api/stats`: everything the dashboard shows, as JSON.
 - `GET/POST /api/settings`, `POST /api/settings/reset`: read or save settings (validated; errors come back as `400` with a message).
+- `POST /api/vehicles/label` with `{"vehicle", "box"}`: "This is …" for a vehicle in view (box optional when only one is in view). `POST /api/appearance/learn` (see [Vehicle appearance](#vehicle-appearance)); `POST /api/appearance/clear` with `{"vehicle"}` (or `{}` for all) forgets learned looks.
 - `POST /api/door/open|closed`: label the current frame. It's refused when the frame clearly shows the opposite; add `?force=1` to override.
 - `POST /api/faces/reload`, `POST /api/summary`, `POST /api/webhook/test`.
 - `POST /api/capture` with `{"note": "..."}`: save the current frame. `GET /api/captures` lists them (newest first, with metadata); `POST /api/captures/note` with `{"id", "note"}` sets the note; `POST /api/captures/delete` with `{"id": "..."}` removes one.
@@ -219,7 +231,7 @@ Video, plates, faces and snapshots stay on the box, in `DATA_DIR`. Face recognit
 
 - One camera per instance. Most consumer cameras allow only **one HD RTSP session**, so a second viewer of `stream1` is refused while Heimdall is connected.
 - Plate reading at night depends on the plate being ~60+ px wide in the frame. A unique 3-character half is enough to identify a vehicle that's already registered; unknown plates are not tracked.
-- Only one vehicle without a visible plate can be told apart reliably. Several nose-in vehicles fall back to spot assignment.
+- Vehicles seen from the front are told apart by look once each has references; similar body styles (two pickups) can score close, and then only a plate decides.
 - Face recognition works best within a few metres of the camera (faces ≥ ~40 px wide). It works in infrared too.
 - Pet names are a best guess from colour (white markings or not) and only in daylight colour frames; small or far pets (a tail at the edge of the door) may not be detected at all.
 

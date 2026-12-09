@@ -394,11 +394,85 @@ def set_door(is_open, frame):
 # ---------------------------------------------------------------- detection
 def detect(frame):
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    with torch.no_grad():
+    with gpu_lock, torch.no_grad():
         inp = proc(images=rgb, return_tensors="pt").to(dev)
         out = model(**inp)
         res = proc.post_process_object_detection(out, target_sizes=torch.tensor([rgb.shape[:2]]).to(dev), threshold=0.25)[0]
     return [(model.config.id2label[int(l)], b.tolist(), float(s)) for b, l, s in zip(res["boxes"].cpu(), res["labels"].cpu(), res["scores"].cpu())]
+
+
+# ---------------------------------------------------------------- appearance
+# A vehicle seen from the front shows no plate in many states, so plates alone can't name it. Each vehicle gets a
+# small set of reference embeddings (RT-DETR's own backbone, mean-pooled, on a grey contrast-normalised crop so
+# daylight colour and night infrared compare). They are learned from plate-confirmed sightings, from "This is …"
+# on the dashboard and from captured frames. A track is named by look only with a clear margin over every other
+# vehicle that could be in view.
+APPEAR_FILE = f"{DATA}/appearance.json"
+APPEAR_MIN = float(os.environ.get("APPEAR_MIN", "0.86"))        # best vehicle's score must reach this
+APPEAR_MARGIN = float(os.environ.get("APPEAR_MARGIN", "0.04"))  # ... and beat every other candidate by this much
+APPEAR_REFS = int(os.environ.get("APPEAR_REFS", "40"))          # references kept per vehicle
+APPEAR_EVERY = float(os.environ.get("APPEAR_EVERY", "1.0"))     # seconds between embeddings of one track
+appear = {"refs": {}}          # vehicle id -> [{"v": [...], "src": "plate|manual|capture", "t": epoch}]
+gpu_lock = threading.Lock()
+APP_CLAHE = cv2.createCLAHE(2.0, (4, 4))
+_MEAN = torch.tensor([0.485, 0.456, 0.406])[:, None, None]
+_STD = torch.tensor([0.229, 0.224, 0.225])[:, None, None]
+
+
+def embed(frame, box):
+    """Unit appearance vector for the vehicle in box (None if the crop is too small)."""
+    x1, y1 = int(max(0, box[0])), int(max(0, box[1]))
+    x2, y2 = int(min(frame.shape[1], box[2])), int(min(frame.shape[0], box[3]))
+    if x2 - x1 < 40 or y2 - y1 < 30:
+        return None
+    g = APP_CLAHE.apply(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY))
+    x = torch.from_numpy(cv2.resize(cv2.cvtColor(g, cv2.COLOR_GRAY2RGB), (320, 160)).astype(np.float32) / 255).permute(2, 0, 1)
+    x = ((x - _MEAN) / _STD)[None].to(dev)
+    with gpu_lock, torch.no_grad():
+        maps = model.model.backbone(x, torch.ones(1, 160, 320, dtype=torch.long, device=dev))
+    fm = maps[-1][0] if isinstance(maps[-1], (tuple, list)) else maps[-1]
+    v = getattr(fm, "tensors", fm).mean(dim=(-1, -2)).ravel().float().cpu().numpy()
+    return v / (np.linalg.norm(v) + 1e-9)
+
+
+def load_appearance():
+    try:
+        appear["refs"] = json.load(open(APPEAR_FILE)).get("refs", {})
+    except FileNotFoundError:
+        appear["refs"] = {}
+    except Exception as e:
+        print("appearance.json ignored:", e, flush=True)
+    print("appearance references:", {k: len(v) for k, v in appear["refs"].items()}, flush=True)
+
+
+def save_appearance():
+    tmp = APPEAR_FILE + ".tmp"
+    json.dump(appear, open(tmp, "w")); os.replace(tmp, APPEAR_FILE)
+
+
+def appear_learn(vid, vec, src):
+    """Keep vec as a reference for vid unless it duplicates one. Manual and capture labels outlive automatic ones."""
+    if vec is None or vid not in VEH:
+        return False
+    refs = appear["refs"].setdefault(vid, [])
+    if any(float(np.dot(vec, np.asarray(r["v"]))) > 0.985 for r in refs):
+        return False
+    refs.append({"v": [round(float(x), 5) for x in vec], "src": src, "t": int(now())})
+    while len(refs) > APPEAR_REFS:
+        auto = [i for i, r in enumerate(refs) if r["src"] == "plate"]
+        refs.pop(auto[0] if auto else 0)
+    save_appearance()
+    return True
+
+
+def appear_scores(vec, cands=None):
+    """{vehicle id: score}, score = mean of the 3 best reference similarities, for vehicles that have references."""
+    out = {}
+    for vid, refs in appear["refs"].items():
+        if vid in VEH and refs and (cands is None or vid in cands):
+            sims = sorted((float(np.dot(vec, np.asarray(r["v"]))) for r in refs), reverse=True)[:3]
+            out[vid] = sum(sims) / len(sims)
+    return out
 
 
 def edit1(a, b):
@@ -478,6 +552,8 @@ def vehicle_ocr(frame, found):
         lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
         lab[:, :, 0] = CLAHE.apply(lab[:, :, 0])
         res, _ = ocr(cv2.cvtColor(lab, cv2.COLOR_LAB2BGR))
+        if not any(len(canon(r[1])) >= 3 for r in (res or [])):
+            res, _ = ocr(crop)   # a lit plate at night can read better without the contrast boost
         for pts, txt, sc in (res or []):
             if len(canon(txt)) < 3:
                 continue
@@ -490,7 +566,7 @@ def vehicle_ocr(frame, found):
 
 plates = {"items": [], "t": 0.0, "n": 0, "veh_t": 0.0}
 OCR_INTERVAL = float(os.environ.get("OCR_INTERVAL", "0.7"))      # seconds between OCR passes while the door is open
-VEH_OCR_INTERVAL = float(os.environ.get("VEH_OCR_INTERVAL", "3"))   # seconds between per-vehicle passes
+VEH_OCR_INTERVAL = float(os.environ.get("VEH_OCR_INTERVAL", "1.5"))   # seconds between per-vehicle passes (unread vehicles only)
 
 
 def ocr_worker():
@@ -517,6 +593,10 @@ def spot_of(frame, box):
     return next((k for k, p in SPOTS.items() if in_poly(p, frame, c)), None)
 
 
+def t_recent(x):
+    return now() - x.get("last", 0) < 2
+
+
 def iou(a, b):
     ix = max(0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
     i = ix * iy
@@ -538,7 +618,8 @@ NOPLATE_OCR = int(os.environ.get("NOPLATE_OCR", "10"))
 
 
 def identify(tr):
-    """Plate first; then spot continuity for a vehicle already home; a nose-in vehicle only on strong evidence."""
+    """Plate first; then the vehicle's learned look; then spot continuity for a vehicle already home (unless the
+    look clearly says otherwise); a vehicle with no plate in view by elimination only when one candidate is left."""
     taken = {t["id"] for t in tracks if t is not tr and t["id"]}
     if tr["plates"]:
         vid, n = tr["plates"].most_common(1)[0]
@@ -546,18 +627,29 @@ def identify(tr):
             return vid, "plate"
     if tr["n"] < 8:
         return None, None
+    cands = [k for k in VEH if k not in taken]
+    scores = appear_scores(tr["emb"], cands) if tr.get("emb") is not None and tr.get("emb_n", 0) >= 3 else {}
+    tr["look"] = {k: round(v, 3) for k, v in sorted(scores.items(), key=lambda kv: -kv[1])}
+    best = max(scores, key=scores.get) if scores else None
+    if best:
+        second = max((v for k, v in scores.items() if k != best), default=0.0)
+        unknown = [k for k in cands if k not in scores]   # never seen: can't be ruled out by look
+        if scores[best] >= APPEAR_MIN and scores[best] - second >= APPEAR_MARGIN and not unknown:
+            return best, "appearance"
+
+    def look_disagrees(k):
+        return bool(best) and best != k and k in scores and scores[best] - scores[k] >= APPEAR_MARGIN
+
     if tr["spot"]:
         same = [k for k, v in st["vehicles"].items() if k in VEH and v.get("home") and v.get("spot") == tr["spot"] and k not in taken]
-        if len(same) == 1:
+        if len(same) == 1 and not look_disagrees(same[0]):
             return same[0], st["vehicles"][same[0]].get("how") or "spot"
-    # nose-in vehicle: seen for a while, many OCR passes and never any text (an unreadable plate still shows as text)
+    # No plate in view after many OCR passes (an unreadable plate still shows as text). That is a nose-in vehicle
+    # OR any vehicle facing the camera (no front plates in many states), so every vehicle not in view is a candidate.
     if tr["n"] >= NOPLATE_FRAMES and tr["ocr_passes"] >= NOPLATE_OCR and tr["text_seen"] == 0:
-        noplate = [k for k, v in VEH.items() if not v["plate_visible"] and k not in taken]
-        if tr["spot"]:
-            in_spot = [k for k in noplate if VEH[k].get("spot") == tr["spot"]]
-            noplate = in_spot or noplate
-        if len(noplate) == 1:
-            return noplate[0], "appearance"
+        left = [k for k in cands if not look_disagrees(k)]
+        if len(left) == 1:
+            return left[0], "appearance"
     return None, None
 
 
@@ -845,8 +937,16 @@ def step(frame):
     for lab, b, sc in vb:
         tr = max(tracks, key=lambda x: iou(x["box"], b), default=None)
         if tr is None or iou(tr["box"], b) < 0.3:
+            # the box can jump (a person walking past, the detector re-fitting a big EV): same spot, nearby centre and
+            # not already matched this frame means the same vehicle, so it keeps its plate votes and identity
+            sp = spot_of(frame, b)
+            near = [x for x in tracks if x.get("last") != t and sp and x["spot"] == sp
+                    and abs((x["box"][0] + x["box"][2]) / 2 - (b[0] + b[2]) / 2) < 0.25 * (b[2] - b[0])]
+            tr = near[0] if near else None
+        if tr is None:
             tr = {"box": b, "first_box": b, "plates": collections.Counter(), "n": 0, "id": None, "how": None,
-                  "ocr_passes": 0, "ocr_t": 0.0, "text_seen": 0, "spot": None}
+                  "ocr_passes": 0, "ocr_t": 0.0, "text_seen": 0, "spot": None, "emb": None, "emb_n": 0, "emb_t": 0.0,
+                  "learned": False}
             tracks.append(tr)
         tr.update(box=b, last=t)
         tr["n"] += 1
@@ -863,12 +963,23 @@ def step(frame):
                     tr["plates"][i["vid"]] += 1
                 pb = i["box"]
                 cv2.rectangle(out, (int(pb[0]), int(pb[1])), (int(pb[2]), int(pb[3])), (0, 220, 255), 3)
+        if t - tr.get("emb_t", 0.0) >= APPEAR_EVERY and (tr["how"] != "plate" or not tr.get("learned")):
+            tr["emb_t"] = t
+            try:
+                e = embed(frame, b)
+            except Exception as ex:
+                e = None; print("embed error:", repr(ex), flush=True)
+            if e is not None:   # running average over the visit: steadier than one frame
+                tr["emb"] = e if tr.get("emb") is None else (0.7 * tr["emb"] + 0.3 * e) / np.linalg.norm(0.7 * tr["emb"] + 0.3 * e)
+                tr["emb_n"] = tr.get("emb_n", 0) + 1
         vid, how = identify(tr)
         if vid and (tr["id"] != vid or (how == "plate" and tr["how"] != "plate")):
             tr["id"], tr["how"] = vid, how
             if how == "plate":
                 c_plates.labels(vid).inc()
                 st["vehicles"][vid]["plate_read"] = VEH[vid]["plate"]
+        if tr["how"] == "plate" and not tr.get("learned") and tr.get("emb_n", 0) >= 3:
+            tr["learned"] = appear_learn(tr["id"], tr["emb"], "plate") or True   # once per visit
         if tr["id"] in VEH:
             k = tr["id"]
             vehicles[k]["seen"] = t
@@ -888,6 +999,9 @@ def step(frame):
         cv2.putText(out, tag, (int(b[0]) + 12, int(b[1]) + 40), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (255, 255, 255), 3)
     tracks[:] = [x for x in tracks if t - x.get("last", t) < 6]
     live["vboxes_need"] = [x["box"] for x in tracks if x.get("last") == t and x.get("how") != "plate"]   # still to be read
+    live["tracks"] = [{"i": i, "box": [round(v) for v in x["box"]], "id": x["id"], "how": x["how"], "spot": x["spot"],
+                       "look": x.get("look", {}), "plate_votes": dict(x["plates"])}
+                      for i, x in enumerate(tracks) if x.get("last") == t]
     cy = st["cycles"][0] if st["cycles"] else None
     if is_open and cy and cy["closed"] is None and t - cy["opened"] > 180 and t - cy.get("settled", 0) > 60:
         settle_cycle(t, frame, window=max(90, D["departure_window"])); cy["settled"] = t   # door left open
@@ -1000,6 +1114,8 @@ def stats():
                          "for": fmt(t - d["since"]) if d.get("since") else None, "closed_score": door["closed_score"],
                          "open_score": door["open_score"], "refs": {k: len(v) for k, v in refs.items()}},
                 "objects": live["objects"], "vehicles": vs, "cycles": cyc,
+                "tracks": [x | {"name": VEH[x["id"]]["nickname"] if x["id"] in VEH else None} for x in live.get("tracks", [])],
+                "appearance": {k: len(appear["refs"].get(k, [])) for k in VEH},
                 "sightings": [{k: v for k, v in s.items() if k != "t"} for s in st["sightings"][:keep]],
                 "events": [{k: v for k, v in e.items() if k != "t"} for e in st["events"][:keep]],
                 "people": {"enabled": bool(S["faces"].get("enabled")), "error": faces["error"], "embeddings": len(faces["names"]),
@@ -1151,6 +1267,53 @@ class H(BaseHTTPRequestHandler):
             for f in glob.glob(f"{CAP_DIR}/{cid}.*") + glob.glob(f"{CAP_DIR}/{cid}-raw.jpg"):
                 os.remove(f)
             self.jsend(200, {"ok": True})
+        elif p == "/api/vehicles/label":
+            # "This is <vehicle>" for a vehicle in view: names the track now and teaches its look
+            b = self.body() or {}
+            vid, box = b.get("vehicle"), b.get("box")
+            raw = live.get("raw")
+            if vid not in VEH or raw is None:
+                return self.jsend(400, {"ok": False, "error": "unknown vehicle or no live frame"})
+            with slock:
+                cur = [x for x in tracks if t_recent(x)]
+                tr = (max(cur, key=lambda x: iou(x["box"], box), default=None) if isinstance(box, list) and len(box) == 4
+                      else (cur[0] if len(cur) == 1 else None))
+                if tr is None:
+                    return self.jsend(400, {"ok": False, "error": "say which vehicle box (more than one in view)"})
+                for x in tracks:
+                    if x is not tr and x["id"] == vid:
+                        x["id"], x["how"] = None, None   # it can't be in two places
+                tr["id"], tr["how"] = vid, "appearance"
+            learned = appear_learn(vid, embed(raw, tr["box"]), "manual")
+            print(f"labelled {vid} at {[round(v) for v in tr['box']]} (learned={learned})", flush=True)
+            self.jsend(200, {"ok": True, "vehicle": vid, "learned": learned, "references": len(appear["refs"].get(vid, []))})
+        elif p == "/api/appearance/learn":
+            # teach a vehicle's look from a captured frame: {"capture", "box": [x1,y1,x2,y2] in full-res pixels, "vehicle"}
+            # "dry_run": true only returns the current scores (how the box would be named today)
+            b = self.body() or {}
+            cid, box, vid = str(b.get("capture", "")), b.get("box"), b.get("vehicle")
+            f = f"{CAP_DIR}/{cid}-raw.jpg"
+            if not re.fullmatch(r"[0-9-]+", cid) or not os.path.exists(f) or not (isinstance(box, list) and len(box) == 4):
+                return self.jsend(400, {"ok": False, "error": "need an existing capture id and a box"})
+            vec = embed(cv2.imread(f), [float(v) for v in box])
+            if vec is None:
+                return self.jsend(400, {"ok": False, "error": "box too small"})
+            scores = {k: round(v, 3) for k, v in sorted(appear_scores(vec).items(), key=lambda kv: -kv[1])}
+            learned = False
+            if not b.get("dry_run"):
+                if vid not in VEH:
+                    return self.jsend(400, {"ok": False, "error": "unknown vehicle", "scores": scores})
+                learned = appear_learn(vid, vec, "capture")
+            self.jsend(200, {"ok": True, "scores_before": scores, "learned": learned,
+                             "references": {k: len(v) for k, v in appear["refs"].items()}})
+        elif p == "/api/appearance/clear":
+            vid = (self.body() or {}).get("vehicle")
+            if vid:
+                appear["refs"].pop(vid, None)
+            else:
+                appear["refs"] = {}
+            save_appearance()
+            self.jsend(200, {"ok": True, "references": {k: len(v) for k, v in appear["refs"].items()}})
         elif p == "/api/pets/ignore":
             b = (self.body() or {}).get("box")
             boxes = [b] if isinstance(b, list) and len(b) == 4 else list(live.get("pets_now", []))
@@ -1195,6 +1358,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *a: (save(), os._exit(0)))   # PID 1 in a container: exit cleanly on stop
     apply_settings(load_settings())
     load_refs()
+    load_appearance()
     for k in VEH:
         g_home.labels(k).set(int(bool(st["vehicles"][k].get("home"))))
     print(f"Garage Heimdall {VERSION} '{SITE}': RT-DETR on {DEVNAME}, vehicles {list(VEH)}", flush=True)

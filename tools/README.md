@@ -6,6 +6,8 @@ Offline scripts for tuning on saved full-resolution frames (grab one from `GET /
 podman run --rm -v $PWD:/g:Z garage-heimdall:rocm python3 /g/tools/doortest.py /g/frames      # door-area similarity matrix
 podman run --rm -v $PWD:/g:Z garage-heimdall:rocm python3 /g/tools/ocrtest2.py /g/frames/*.jpg # detect-then-zoom plate OCR
 podman run --rm -v $PWD:/g:Z garage-heimdall:rocm python3 /g/tools/dettest.py /g/frames/*.jpg  # vehicle detections (RT-DETR v1 vs v2)
+podman run --rm -v $PWD:/g:Z garage-heimdall:rocm python3 /g/tools/appeartest.py \
+  /g/frames/a.jpg:700,660,1280,890:car-night /g/frames/b.jpg:720,570,1270,890:car-day        # vehicle look similarity matrix
 ```
 
 The door/parking fractions inside the scripts are the defaults; edit them to match your `areas`.

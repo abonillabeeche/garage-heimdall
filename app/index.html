@@ -64,6 +64,10 @@
  .st.home{background:rgba(48,186,120,.18);color:var(--green);border:1px solid rgba(48,186,120,.5)}
  .st.away{background:rgba(255,198,92,.12);color:var(--amber);border:1px solid rgba(255,198,92,.4)}
  .st.unk{background:#123f35;color:var(--mut);border:1px solid var(--line)}
+ .trk{padding:9px 4px;border-bottom:1px dashed #1b4d43;font-size:14px}
+ .trk .look{color:var(--mut);font-size:12.5px;margin:3px 0 6px}
+ .trk button{font:inherit;font-size:12.5px;background:#123f35;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:3px 9px;margin:0 6px 4px 0;cursor:pointer}
+ .trk button:hover{border-color:var(--mint)}
  .how{font-size:12px;color:var(--blue);border:1px solid #2b5a7a;border-radius:4px;padding:0 6px;margin-left:6px}
  .inview{color:var(--green);font-size:12px;margin-left:6px}
  .low{display:grid;grid-template-columns:1.35fr 1fr 1fr;gap:18px;padding:0 26px 22px}
@@ -122,7 +126,7 @@
    <div class="door"><div class="gd" id="gd"><div class="panels"></div><div class="car">🚙</div></div>
     <div><div class="dstate" id="dstate">-</div><div class="dmeta" id="dmeta"></div></div></div>
    <div class="calib" id="calib">Not calibrated yet: with the door <b>closed</b>, press “This frame is CLOSED” at the bottom of the page; later, with the door <b>open</b>, press “This frame is OPEN”.</div></div>
-  <div class="card"><h3>Vehicles <span class="r muted" id="homecount"></span></h3><div id="veh"></div></div>
+  <div class="card"><h3>Vehicles <span class="r muted" id="homecount"></span></h3><div id="veh"></div><div id="inview"></div></div>
   <div class="card"><h3>Summary <span class="r"><button id="btn-sum" onclick="summary()">Summarize today</button></span></h3>
    <div class="muted" id="sumhint">Written by a local LLM on the same box, from the event log only.</div><div id="summary"></div></div>
  </div>
@@ -141,6 +145,11 @@ const $ = id => document.getElementById(id);
 const ICON = {door:'🚪', arrival:'🟢', departure:'🟠', absent:'⚪', person:'🧍', pet:'🐈', face:'🙂', capture:'📸'};
 function zoom(src, text){ $('lbximg').src = src; $('lbxt').textContent = text || ''; $('lbx').style.display = 'flex'; }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('lbx').style.display = 'none'; });
+async function labelVeh(vehicle, box) {
+  const r = await (await fetch('/api/vehicles/label', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({vehicle, box})})).json();
+  if (!r.ok) alert(r.error || 'could not label');
+  window._tk = null;
+}
 async function captureFrame(){
   // grab the frame the moment the button is pressed; the note is added afterwards
   const f = $('flash'); f.style.transition = 'none'; f.style.opacity = .8; requestAnimationFrame(() => { f.style.transition = 'opacity .5s'; f.style.opacity = 0; });
@@ -219,6 +228,18 @@ async function tick(){
         <div class="ln">${v.plate ? '<span class="plate">' + esc(v.plate) + '</span> ' : '<span class="muted">no plate registered · </span>'}${v.parks === 'nose-in' ? 'parks nose-in' : 'backs in'}${how}</div>
         <div class="ln">${v.since ? (v.home ? 'home since ' : 'left ') + v.since + ' · ' + v.for : 'not seen yet'}</div></div>${st}</div>`; }).join('');
     $('homecount').textContent = `${home} of ${d.vehicles.length} home`;
+    // vehicles in view right now: how each was named, how it looks to the model, and "This is …" to teach it
+    const tk = JSON.stringify((d.tracks || []).map(x => [x.id, x.how, x.look, x.spot]));
+    if (tk !== window._tk) { window._tk = tk;
+      const nm = Object.fromEntries(d.vehicles.map(v => [v.id, v.short]));
+      $('inview').innerHTML = (d.tracks || []).length ? '<h4 class="muted" style="margin:14px 0 4px;font-weight:600">In view now</h4>' + d.tracks.map(x => {
+        const how = x.id ? (x.how === 'plate' ? 'by plate' : x.how === 'appearance' ? 'by appearance' : 'by spot') : 'identifying…';
+        const look = Object.entries(x.look || {}).map(([k, v]) => `${esc(nm[k] || k)} ${v.toFixed(2)}`).join(' · ');
+        return `<div class="trk"><b>${esc(x.name || 'Unknown vehicle')}</b> <span class="muted">${x.spot ? esc(x.spot) + ' spot · ' : ''}${how}</span>
+          <div class="look">${look ? 'looks like: ' + look : 'learning its look…'}</div>
+          ${d.vehicles.filter(v => v.id !== x.id).map(v => `<button onclick='labelVeh(${JSON.stringify(v.id)}, ${JSON.stringify(x.box)})'>This is ${esc(v.short)}</button>`).join('')}</div>`;
+      }).join('') : '';
+    }
     const ck = JSON.stringify(d.cycles);
     if (ck !== lastCyc){ lastCyc = ck;
       $('cycles').innerHTML = d.cycles.map(c => `<div class="cyc"><img class="zoom" src="/snap/${c.close_snap || c.id}.jpg" onclick="zoom(this.src, '')">
