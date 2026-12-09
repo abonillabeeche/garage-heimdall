@@ -24,6 +24,16 @@
  .card h3 .r{margin-left:auto;text-transform:none;letter-spacing:0}
  .live{position:relative;padding:0;overflow:hidden;align-self:start}
  .live img{width:100%;display:block;aspect-ratio:16/9;background:#000;object-fit:cover}
+ .live img.portrait{object-fit:contain}
+ .stage{position:relative}
+ .strip .capbtn{position:static;margin-left:auto;box-shadow:none}
+ .strip{display:flex;gap:10px;align-items:center;padding:10px 12px;border-top:1px solid var(--line);background:#06201b}
+ .pip{position:relative;height:120px;border:2px solid var(--line);border-radius:10px;overflow:hidden;cursor:pointer;background:#000}
+ .pip:hover{border-color:#30ba78}
+ .live .pip img{height:100%;width:auto;aspect-ratio:auto;object-fit:contain}
+ .pip .lbl{position:absolute;left:6px;bottom:6px;font-size:12px;padding:2px 8px}
+ .strip .hint{color:var(--mut);font-size:13px}
+ .camtag{font-size:11px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:0 5px;margin-left:4px}
  .live .hud{position:absolute;left:14px;bottom:12px;display:flex;gap:8px}
  .pill{background:rgba(6,32,27,.78);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:14px}
  .rec{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff4d4d;margin-right:6px;animation:blink 1.4s infinite}
@@ -117,10 +127,13 @@
  <div id="clock"><div class="t" id="time"></div><div class="d" id="date"></div></div><a class="gear" href="/settings" title="Settings">⚙ Settings</a></header>
 <main>
  <div class="lbx" id="lbx" onclick="this.style.display='none'"><img id="lbximg"><div class="t" id="lbxt"></div></div>
- <div class="card live"><img id="live" alt="garage camera">
-  <div class="hud"><span class="pill"><span class="rec"></span>LIVE · Tapo C210</span><span class="pill" id="perf"></span></div>
+ <div class="card live"><div class="stage"><img id="live" alt="camera">
+  <div class="hud"><span class="pill"><span class="rec"></span>LIVE · <span id="camname">Garage</span></span><span class="pill" id="perf"></span></div>
   <div class="counts" id="counts"></div>
-  <button class="capbtn" onclick="captureFrame()" title="Save this frame for review later">📸 Capture frame!</button><div class="flash" id="flash"></div></div>
+  <div class="flash" id="flash"></div></div>
+  <div class="strip" id="strip"><div class="pip" id="pip" onclick="swapCam()" title="Click to make this the big view"><img id="pipimg" alt="other camera"><span class="pill lbl" id="piplbl"></span></div>
+   <span class="hint" id="piphint">Click to switch cameras</span>
+   <button class="capbtn" onclick="captureFrame()" title="Save the big view's frame for review later">📸 Capture frame!</button></div></div>
  <div class="side">
   <div class="card"><h3>Garage door <span class="r muted" id="dscore"></span></h3>
    <div class="door"><div class="gd" id="gd"><div class="panels"></div><div class="car">🚙</div></div>
@@ -142,7 +155,7 @@
  <button class="ghost" onclick="label('closed')">This frame is CLOSED</button><span id="refs"></span></footer>
 <script>
 const $ = id => document.getElementById(id);
-const ICON = {door:'🚪', arrival:'🟢', departure:'🟠', absent:'⚪', person:'🧍', pet:'🐈', face:'🙂', capture:'📸'};
+const ICON = {door:'🚪', arrival:'🟢', departure:'🟠', absent:'⚪', person:'🧍', pet:'🐈', face:'🙂', vehicle:'🚗', capture:'📸'};
 function zoom(src, text){ $('lbximg').src = src; $('lbxt').textContent = text || ''; $('lbx').style.display = 'flex'; }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('lbx').style.display = 'none'; });
 async function labelVeh(vehicle, box) {
@@ -153,7 +166,7 @@ async function labelVeh(vehicle, box) {
 async function captureFrame(){
   // grab the frame the moment the button is pressed; the note is added afterwards
   const f = $('flash'); f.style.transition = 'none'; f.style.opacity = .8; requestAnimationFrame(() => { f.style.transition = 'opacity .5s'; f.style.opacity = 0; });
-  const d = await (await fetch('/api/capture', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})).json();
+  const d = await (await fetch('/api/capture', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({camera: mainCam})})).json();
   if (!d.ok){ alert('Not captured: ' + d.error); return; }
   loadCaptures();
   const note = prompt(`Captured at ${d.capture.time}. Add a note (what should we look at?):`, '');
@@ -200,15 +213,22 @@ async function label(l){
   const d = await (await fetch('/api/door/' + l, {method:'POST'})).json();
   $('refs').textContent = d.ok ? `saved · references: ${d.refs.open} open, ${d.refs.closed} closed` : (d.error || 'no frame yet');
 }
+let cams = [], mainCam = localStorage.getItem('heimdall.mainCam') || 'garage';
 let lastCyc = '', lastGal = '';
 async function tick(){
   try{
     const d = await (await fetch('/api/stats')).json();
     $('title').textContent = d.site; $('model').textContent = d.detector; $('ocr').textContent = d.ocr; $('device').textContent = d.device;
     $('time').textContent = d.time; $('date').textContent = d.date;
-    $('cam').textContent = d.camera.up ? 'online' : 'offline';
-    $('perf').textContent = d.camera.up ? `${d.camera.fps} fps · ${d.camera.ms} ms/frame` : 'reconnecting…';
-    const o = d.objects || {};
+    cams = d.cameras || [{id: 'garage', name: 'Garage', up: d.camera.up, fps: d.camera.fps, ms: d.camera.ms, objects: d.objects}];
+    if (!cams.find(c => c.id === mainCam)) mainCam = 'garage';
+    const mc = cams.find(c => c.id === mainCam), oc = cams.find(c => c.id !== mainCam);
+    $('cam').textContent = cams.map(c => (cams.length > 1 ? c.name + ' ' : '') + (c.up ? 'online' : 'offline')).join(' · ');
+    $('camname').textContent = mc.name;
+    $('perf').textContent = mc.up ? `${mc.fps} fps · ${mc.ms} ms/frame` : 'reconnecting…';
+    $('pip').style.display = $('piphint').style.display = oc ? '' : 'none';
+    if (oc) $('piplbl').textContent = oc.name + (oc.up ? '' : ' · offline');
+    const o = mc.objects || {};
     $('counts').innerHTML = [['🚙','vehicles',o.vehicles],['🧍','person',o.person],['🐈','cat',o.cat],['🐕','dog',o.dog]]
       .filter(x => x[2]).map(x => `<span class="pill">${x[0]} ${x[2]} ${x[1]}</span>`).join('');
     const dr = d.door, open = dr.open;
@@ -251,7 +271,7 @@ async function tick(){
     const gk = d.sightings.map(s => s.id + (s.name || '')).join(',');
     if (gk !== lastGal){ lastGal = gk;
       $('gal').innerHTML = d.sightings.map(s => `<div class="sg"><img class="zoom" src="/snap/${s.id}.jpg" loading="lazy" onclick="zoom('/snap/${s.id}.jpg', '${esc(s.name || s.kind)} · ${esc(s.time)}')">
-        <div class="cap">${s.name ? '<b class="k-name">' + esc(s.name) + (s.guess ? '?' : '') + (s.kind !== 'person' ? ' <span class="muted">' + s.kind + '</span>' : '') + '</b>' : '<b class="k-' + s.kind + '">' + (s.count > 1 ? s.count + ' ' : '') + s.kind + (s.count > 1 ? 's' : '') + '</b>'} · ${s.time}</div></div>`).join('')
+        <div class="cap">${s.name ? '<b class="k-name">' + esc(s.name) + (s.guess ? '?' : '') + (s.kind !== 'person' ? ' <span class="muted">' + s.kind + '</span>' : '') + '</b>' : '<b class="k-' + s.kind + '">' + (s.count > 1 ? s.count + ' ' : '') + s.kind + (s.count > 1 ? 's' : '') + '</b>'}${s.camera && s.camera !== 'garage' ? '<span class="camtag">' + esc(s.camera) + '</span>' : ''} · ${s.time}</div></div>`).join('')
         || '<div class="muted">Nobody yet. Cats welcome.</div>'; }
     const ek = d.events.length + (d.events[0] ? d.events[0].time + d.events[0].text : '');
     if (ek !== window._ek) { window._ek = ek; $('events').innerHTML = d.events.map(e => `<div><span class="i">${ICON[e.kind] || '•'}</span><span class="t">${e.time}</span><span>${esc(e.text)}</span></div>`).join(''); }
@@ -263,18 +283,32 @@ async function tick(){
   }catch(e){}
 }
 tick(); setInterval(tick, 1000);
-// live view: fetch one frame at a time and swap only fully loaded frames (works in every browser, never goes black)
-let liveUrl = null, liveFails = 0;
-async function nextFrame(){
+// live view: fetch one frame at a time and swap only fully loaded frames (works in every browser, never goes black).
+// Two cameras: the big view refreshes fast, the small picture-in-picture tile slower; click the tile to swap them.
+function swapCam(){
+  const oc = cams.find(c => c.id !== mainCam); if (!oc) return;
+  mainCam = oc.id; localStorage.setItem('heimdall.mainCam', mainCam);
+  [$('live').src, $('pipimg').src] = [$('pipimg').src, $('live').src];   // swap now, fresh frames follow
+  tick();
+}
+const loops = {main: {url: null, fails: 0}, pip: {url: null, fails: 0}};
+async function nextFrame(slot){
+  const L = loops[slot], el = $(slot === 'main' ? 'live' : 'pipimg');
+  const cam = slot === 'main' ? mainCam : (cams.find(c => c.id !== mainCam) || {}).id;
+  if (!cam){ setTimeout(() => nextFrame(slot), 1000); return; }
   try{
-    const r = await fetch('/frame.jpg?t=' + Date.now(), {cache: 'no-store'});
+    const r = await fetch(`/frame.jpg?cam=${cam}&t=${Date.now()}`, {cache: 'no-store'});
     if (!r.ok) throw new Error(r.status);
     const url = URL.createObjectURL(await r.blob());
     const img = new Image();
-    img.onload = () => { $('live').src = url; if (liveUrl) URL.revokeObjectURL(liveUrl); liveUrl = url; liveFails = 0; setTimeout(nextFrame, 150); };
-    img.onerror = () => { URL.revokeObjectURL(url); setTimeout(nextFrame, 500); };
+    img.onload = () => {
+      el.src = url; if (L.url) URL.revokeObjectURL(L.url); L.url = url; L.fails = 0;
+      if (slot === 'main') el.classList.toggle('portrait', img.naturalHeight > img.naturalWidth);
+      setTimeout(() => nextFrame(slot), slot === 'main' ? 150 : 700);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); setTimeout(() => nextFrame(slot), 500); };
     img.src = url;
-  }catch(e){ liveFails++; setTimeout(nextFrame, Math.min(5000, 500 * liveFails)); }
+  }catch(e){ L.fails++; setTimeout(() => nextFrame(slot), Math.min(5000, 500 * L.fails)); }
 }
-nextFrame();
+nextFrame('main'); nextFrame('pip');
 </script></body></html>

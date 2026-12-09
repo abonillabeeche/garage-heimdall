@@ -10,11 +10,13 @@
                 "person_cooldown": 60, "pet_cooldown": 90, "departure_window": 30, "min_frames": 3},
   "pets": [
     {"name": "Whiskers", "species": "cat", "white_markings": false},
-    {"name": "Socks", "species": "cat", "white_markings": true}
+    {"name": "Socks", "species": "cat", "white_markings": true},
+    {"name": "Marmalade", "species": "cat", "white_markings": true, "coat": "orange"}
   ],
   "faces": {"enabled": false, "qdrant_url": "http://qdrant.qdrant.svc:6333", "collection": "face_embeddings", "threshold": 0.40,
             "min_face_px": 36, "aliases": {}},
   "summary": {"llm_url": "", "model": ""},
   "notifications": {"webhook_url": "", "public_url": "", "events": ["arrival", "departure", "face"]},
+  "driveway": {"enabled": true, "name": "Driveway", "rotate": 0, "fps": 3, "park_seconds": 10, "area": []},
   "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500}
 }

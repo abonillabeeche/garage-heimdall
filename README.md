@@ -45,6 +45,7 @@ More detail: [docs/architecture.md](docs/architecture.md).
 **Camera**
 - Any camera with an **RTSP** stream. The main (HD) stream is used for plates. Tested with a **TP-Link Tapo C210** (2304×1296, H.264); see [docs/camera-tapo-c210.md](docs/camera-tapo-c210.md).
 - Mount it **inside the garage looking out through the door**, so that with the door open the vehicles' rear plates (back-in parking) face the camera.
+- Optional **second camera outside**, on the driveway: people, faces, vehicles and plates in a polygon you draw; see [docs/camera-driveway.md](docs/camera-driveway.md).
 
 **Software dependencies**
 
@@ -135,7 +136,7 @@ Settings come from three layers, each overriding the previous one:
 | `site` | `name`, `timezone` | header title, IANA timezone for all timestamps |
 | `vehicles[]` | `nickname`, `year`, `make`, `model`, `plate`, `parks` (`back-in`/`nose-in`), `spot`, `color` | the household vehicles; `plate` may be `null` |
 | `areas` | `door`, `parking` (`[x1,y1,x2,y2]` fractions of the frame), `spots` (names, left to right) | where to look |
-| `pets[]` | `name`, `species` (`cat`/`dog`), `white_markings` (`true`/`false`) | optional; names a pet sighting ("Cat seen (probably Whiskers)") in colour frames when one pet of a species has white markings and one hasn't. The white-fur share threshold is `PET_WHITE_RATIO` (0.12) |
+| `pets[]` | `name`, `species` (`cat`/`dog`), `white_markings` (`true`/`false`), optional `coat` (`orange`) | optional; names a pet sighting ("Cat seen (probably Whiskers)") in colour frames. A pet with `coat: orange` is named when the box is mostly orange fur (`PET_ORANGE_RATIO`, 0.12); among the others, one pet with white markings and one without are told apart by the white-fur share (`PET_WHITE_RATIO`, 0.12) |
 | `detection` | `fps`, `people`, `cats`, `dogs`, `person_threshold`, `vehicle_threshold`, `person_cooldown`, `pet_cooldown`, `min_frames`, `departure_window` | sensitivity and timing |
 | `faces` | `enabled`, `qdrant_url`, `collection`, `threshold` (cosine, default 0.40), `min_face_px`, `aliases` (`{"enrolled": "shown"}`), `refresh_seconds` | face recognition |
 | `summary` | `llm_url` (…/v1), `model` | daily summary |
@@ -147,6 +148,7 @@ Settings come from three layers, each overriding the previous one:
 | Variable | Default | Meaning |
 |---|---|---|
 | `CAMERA_URL` | – | RTSP URL including credentials (keep it in a Secret). Never shown in the UI. |
+| `DRIVEWAY_URL` | – | Optional second, outdoor camera (driveway). See [docs/camera-driveway.md](docs/camera-driveway.md). |
 | `DATA_DIR` | `/data` | state, snapshots, door references, saved settings |
 | `HEIMDALL_CONFIG` | `/config/heimdall.json` | optional config file |
 | `QDRANT_URL`, `LLM_URL`, `LLM_MODEL` | – | defaults for the faces and summary settings |

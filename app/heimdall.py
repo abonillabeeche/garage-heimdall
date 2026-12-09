@@ -59,13 +59,17 @@ DEFAULTS = {
     "detection": {"fps": 5, "people": True, "cats": True, "dogs": True, "person_threshold": 0.45, "vehicle_threshold": 0.3,
                   "person_cooldown": 60, "pet_cooldown": 90, "departure_window": 30, "min_frames": 3},
     "faces": {"enabled": bool(os.environ.get("QDRANT_URL")), "qdrant_url": os.environ.get("QDRANT_URL", ""),
-              "collection": "face_embeddings", "threshold": 0.40, "min_face_px": 36, "aliases": {}, "refresh_seconds": 120},
+              "collection": "face_embeddings", "threshold": 0.40, "min_face_px": 36, "aliases": {}, "refresh_seconds": 120,
+              "min_matches": 1},   # matching frames before a name is announced (1 = the moment the face matches)
     "pets": [],   # [{"name": "Whiskers", "species": "cat", "white_markings": false}, ...] for best-effort naming in colour frames
     "summary": {"llm_url": os.environ.get("LLM_URL", ""), "model": os.environ.get("LLM_MODEL", "")},
     "notifications": {"webhook_url": "", "events": ["arrival", "departure", "face"], "public_url": ""},
+    "driveway": {"enabled": True, "name": "Driveway", "rotate": 0, "area": [], "fps": 3,
+                 "ptz_preset": "", "ptz_profile": "profile_1", "ptz_return_minutes": 10,
+                 "park_seconds": 10, "move_fraction": 0.025},
     "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500},
 }
-EVENT_KINDS = ["door", "arrival", "departure", "absent", "person", "pet", "face", "capture"]
+EVENT_KINDS = ["door", "arrival", "departure", "absent", "person", "pet", "face", "vehicle", "capture"]
 COLORS = ["#7f9cb8", "#e0b25c", "#5cc4e0", "#d97ab8", "#8fd36b", "#f08a5d"]
 
 
@@ -124,6 +128,14 @@ def validate(s):
         err.append("pets must be a list of {name, species: cat|dog, white_markings: true|false}")
     if not 0.2 <= float(s["faces"].get("threshold", 0)) <= 0.9:
         err.append("faces.threshold must be between 0.2 and 0.9")
+    dwc = s.get("driveway", {})
+    a = dwc.get("area") or []
+    if dwc.get("rotate", 0) not in (0, 90, 180, 270):
+        err.append("driveway.rotate must be 0, 90, 180 or 270")
+    if a and not (len(a) >= 3 and all(isinstance(p, list) and len(p) == 2 and all(isinstance(x, (int, float)) and 0 <= x <= 1 for x in p) for p in a)):
+        err.append("driveway.area must be empty or a list of 3+ [x, y] fractions")
+    if not isinstance(dwc.get("fps", 3), (int, float)) or not 1 <= dwc.get("fps", 3) <= 10:
+        err.append("driveway.fps must be between 1 and 10")
     try:
         ZoneInfo(s["site"]["timezone"])
     except Exception:
@@ -189,7 +201,23 @@ DEVNAME = torch.cuda.get_device_name(0) if dev == "cuda" else "CPU"
 MODELPATH = os.environ.get("MODEL_PATH", "/models/rtdetr_v2_r18vd")
 proc = AutoImageProcessor.from_pretrained(MODELPATH)
 model = AutoModelForObjectDetection.from_pretrained(MODELPATH).to(dev).eval()
-ocr = RapidOCR()
+_ocr = RapidOCR()
+ocr_lock = threading.Lock()
+
+
+def ocr(*a, **k):   # one engine, two camera pipelines: serialize the calls
+    with ocr_lock:
+        return _ocr(*a, **k)
+
+
+def ocr_rec_batch(imgs):
+    """Recognise many small text images in one call: [(text, score)]. About 40x faster than one call each."""
+    if not imgs:
+        return []
+    with ocr_lock:
+        return list(_ocr.text_recognizer(imgs)[0])
+
+
 FMODELS = os.environ.get("FACE_MODELS", "/models/face")
 face_det = cv2.FaceDetectorYN.create(f"{FMODELS}/face_detection_yunet_2023mar.onnx", "", (320, 320), 0.8, 0.3, 50)
 face_rec = cv2.FaceRecognizerSF.create(f"{FMODELS}/face_recognition_sface_2021dec.onnx", "")
@@ -739,8 +767,9 @@ def pet_filter(dets, t):
 
 
 def pet_name(frame, box, species):
-    """Best-effort name from the household pets list: only in colour frames, only when one pet of the species has white
-    markings and one hasn't. Returns (name or None, white-fur ratio)."""
+    """Best-effort name from the household pets list, only in colour frames. A pet with "coat": "orange" is named when
+    the box is mostly orange fur; otherwise, among the remaining pets of the species, one with white markings and one
+    without are told apart by the white-fur share. Returns (name or None, white-fur ratio)."""
     pets = [p for p in S.get("pets", []) if p.get("species") == species]
     if not pets:
         return None, 0.0
@@ -752,6 +781,14 @@ def pet_name(frame, box, species):
         return None, 0.0   # infrared: no colour to go by
     hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
     white = float(((hsv[:, :, 2] > 170) & (hsv[:, :, 1] < 45)).mean())
+    orange = float(((hsv[:, :, 0] >= 5) & (hsv[:, :, 0] <= 25) & (hsv[:, :, 1] > 45) & (hsv[:, :, 2] > 90)).mean())   # pale ginger too
+    gingers = [p for p in pets if p.get("coat") == "orange"]
+    if gingers:
+        if orange >= float(os.environ.get("PET_ORANGE_RATIO", "0.12")):
+            return (gingers[0]["name"] if len(gingers) == 1 else None), white
+        pets = [p for p in pets if p.get("coat") != "orange"]
+        if not pets:
+            return None, white
     if len(pets) == 1:
         return pets[0]["name"], white
     marked = [p for p in pets if p.get("white_markings")]
@@ -810,8 +847,16 @@ def faces_worker():
 who = {"votes": collections.Counter(), "last_person": 0.0, "announced": {}, "seen": {}, "logged": 0.0, "cand": None}
 
 
+face_lock = threading.Lock()
+
+
 def face_id(frame, box):
     """(name or None, score, face box in frame) for the largest face in the upper part of a person box."""
+    with face_lock:   # the YuNet detector keeps its input size between calls; two cameras share it
+        return _face_id(frame, box)
+
+
+def _face_id(frame, box):
     if not len(faces["embs"]):
         return None, 0.0, None
     h, w = frame.shape[:2]
@@ -865,7 +910,7 @@ def recognise(frame, out, pp_dets, t):
         who["seen"][name] = t
         with slock:
             st["people_seen"][name] = t
-        if who["votes"][name] >= 2 and t - who["announced"].get(name, 0) > S["detection"]["person_cooldown"] * 5:
+        if who["votes"][name] >= S["faces"].get("min_matches", 1) and t - who["announced"].get(name, 0) > S["detection"]["person_cooldown"] * 5:
             who["announced"][name] = t
             sid = snapshot(frame, b)
             with slock:
@@ -1047,10 +1092,424 @@ def worker():
         live["up"] = False; g_up.set(0); cap.release(); time.sleep(2)
 
 
+# ---------------------------------------------------------------- second camera: the driveway
+# An outdoor camera outside the garage door. A lighter pipeline than the garage one: no door, no "who is home"
+# bookkeeping. Inside the driveway polygon it logs people (with face names when the face is big enough) and
+# vehicles, reads plates on each vehicle (registered ones are named; others are logged as text) and keeps one
+# event per visit: a car parked on the driveway for hours is one event, not one per minute.
+DW_URL = os.environ.get("DRIVEWAY_URL", "")
+ROT = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+dw = {"jpg": None, "raw": None, "up": False, "fps": 0.0, "ms": 0, "objects": {}, "tracks": [], "gone": [],
+      "streak": collections.Counter(), "last_sight": collections.defaultdict(float), "faces": collections.Counter(),
+      "face_t": 0.0, "vehicles_now": []}
+PLATE_RE = re.compile(r"^[A-Z0-9]{5,8}$")
+
+
+def dw_enabled():
+    return bool(DW_URL) and S.get("driveway", {}).get("enabled", True)
+
+
+def dw_area(frame):
+    a = S["driveway"].get("area") or []
+    h, w = frame.shape[:2]
+    return (np.array(a, np.float32) * [w, h]).astype(np.int32) if len(a) >= 3 else None
+
+
+def dw_inside(poly, b):
+    return poly is None or cv2.pointPolygonTest(poly, ((b[0] + b[2]) / 2, b[3]), False) >= 0   # feet / tyres on the driveway
+
+
+def order4(p):
+    """TL, TR, BR, BL of four points. A plate is wide, so the two leftmost points are its left edge even when it is
+    seen at a steep slant (ordering by x+y breaks there)."""
+    p = np.array(p, np.float32).reshape(-1, 2)
+    p = p[np.argsort(p[:, 0])]
+    l, r = p[:2][np.argsort(p[:2, 1])], p[2:][np.argsort(p[2:, 1])]
+    return np.float32([l[0], r[0], r[1], l[1]])
+
+
+def quad_of(c):
+    """Four corners of a blob: the convex hull simplified to 4 points, else its minimum-area rectangle."""
+    hull = cv2.convexHull(c)
+    per = cv2.arcLength(hull, True)
+    for eps in (0.02, 0.03, 0.045, 0.06, 0.08):
+        ap = cv2.approxPolyDP(hull, eps * per, True)
+        if len(ap) == 4:
+            return order4(ap)
+        if len(ap) < 4:
+            break
+    return order4(cv2.boxPoints(cv2.minAreaRect(c)))
+
+
+def plate_candidates(img, box, max_n=5):
+    """Bright, plate-shaped quadrilaterals in the lower part of a vehicle box, in frame coordinates, most plate-like first."""
+    H, W = img.shape[:2]
+    x1, x2 = int(max(0, box[0])), int(min(W, box[2]))
+    y1, y2 = int(max(0, box[1] + 0.35 * (box[3] - box[1]))), int(min(H, box[3]))
+    crop = img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return []
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    v, s = hsv[:, :, 2], hsv[:, :, 1]
+    A = crop.shape[0] * crop.shape[1]
+    found, parts = [], []
+    # several brightness cut-offs: bright pavers or sky in the crop push a percentile above an off-white plate
+    for thr in sorted({int(max(110, np.percentile(v, 93))), int(max(100, np.percentile(v, 85))), 140}):
+        m = ((v >= thr) & (s < 110)).astype(np.uint8) * 255
+        for kx in (max(9, crop.shape[1] // 90), max(18, crop.shape[1] // 45)):   # fill letters; join halves split by a logo
+            mm = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, max(5, kx * 2 // 3))))
+            mm = cv2.morphologyEx(mm, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+            for c in cv2.findContours(mm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+                a = cv2.contourArea(c)
+                if not 0.0004 * A < a < 0.06 * A or a < 250:
+                    continue
+                (cx, cy), (rw, rh), ang = cv2.minAreaRect(c)
+                lo, hi = sorted((rw, rh))
+                fill = a / max(rw * rh, 1)
+                if lo >= 5 and fill >= 0.35 and hi / max(lo, 1) <= 6 and a >= 0.0002 * A:
+                    parts.append((cv2.boundingRect(c), c))
+                if lo < 8 or not 1.3 <= hi / lo <= 5.0 or fill < 0.45:
+                    continue
+                q = quad_of(c)   # keeps the slant of a plate seen at an angle
+                score = fill - 0.15 * abs(np.log((hi / lo) / 2.6))   # foreshortened plates look about 2-4 : 1
+                found.append((score, cv2.boundingRect(c), q + np.float32([x1, y1])))
+    # a state logo can split the plate into two halves: join neighbours of similar height side by side
+    parts = sorted({id(c): (r, c) for r, c in parts}.values(), key=lambda rc: -rc[0][2] * rc[0][3])[:40]   # paver texture makes thousands
+    for i in range(len(parts)):
+        for j in range(i + 1, len(parts)):
+            (ra, ca), (rb, cb) = parts[i], parts[j]
+            if ra[0] > rb[0]:
+                (ra, ca), (rb, cb) = (rb, cb), (ra, ca)
+            gap = rb[0] - (ra[0] + ra[2])
+            hmax = max(ra[3], rb[3])
+            if not -0.3 * hmax <= gap <= 0.8 * hmax or not 0.4 <= ra[3] / rb[3] <= 2.5:
+                continue
+            if min(ra[1] + ra[3], rb[1] + rb[3]) - max(ra[1], rb[1]) < 0.2 * hmax:
+                continue
+            hull = cv2.convexHull(np.vstack([ca, cb]))
+            a = cv2.contourArea(hull)
+            (cx, cy), (rw, rh), ang = cv2.minAreaRect(hull)
+            lo, hi = sorted((rw, rh))
+            if not 0.0004 * A < a < 0.06 * A or lo < 8 or not 1.3 <= hi / lo <= 5.0:
+                continue
+            q = quad_of(hull)
+            found.append((0.6 - 0.15 * abs(np.log((hi / lo) / 2.6)), cv2.boundingRect(hull), q + np.float32([x1, y1])))
+    out = []
+    for sc, r, q in sorted(found, key=lambda t: -t[0]):
+        if any(_overlap(r, r2) > 0.6 for _, r2, _ in out):
+            continue
+        out.append((sc, r, q))
+    return [q for _, _, q in out[:max_n]]
+
+
+def _overlap(a, b):
+    ix = max(0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])); iy = max(0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    return inter / max(1, a[2] * a[3] + b[2] * b[3] - inter)   # IoU: a half plate must not hide the whole one
+
+
+def warp_plate(img, q, pad=1.15, pad_y=1.7, H=48):
+    """Straighten a plate quad to 2:1 (US plates are 12 x 6 in). pad_y is larger because the bright patch misses
+    the dark text rows at the top and bottom of the plate."""
+    c = q.mean(0)
+    ux = ((q[1] + q[2]) - (q[0] + q[3])) / 2; uy = ((q[3] + q[2]) - (q[0] + q[1])) / 2
+    qq = np.float32([c - ux * pad / 2 - uy * pad_y / 2, c + ux * pad / 2 - uy * pad_y / 2,
+                     c + ux * pad / 2 + uy * pad_y / 2, c - ux * pad / 2 + uy * pad_y / 2])
+    M = cv2.getPerspectiveTransform(qq, np.float32([[0, 0], [2 * H, 0], [2 * H, H], [0, H]]))
+    return cv2.warpPerspective(img, M, (2 * H, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _rec_text(r):
+    """Join the recognizer's pieces: a state logo in the middle splits a plate into two reads."""
+    return "".join(x[1] if isinstance(x, (list, tuple)) and len(x) >= 2 and isinstance(x[1], str)
+                   else (x[0] if isinstance(x, (list, tuple)) and x and isinstance(x[0], str) else "") for x in (r or []))
+
+
+def dw_plate(frame, b):
+    """Read the plate of one vehicle box (front or rear: this camera sees both). Returns (vehicle id, how, text).
+    Every candidate is straightened a few ways and all are read in one batch. Two different halves of the same
+    registered plate (say "ABC" and "123") count as a full read."""
+    imgs = []
+    for q in plate_candidates(frame, b):
+        for pad, pad_y, hh in ((1.0, 1.0, 64), (1.08, 1.15, 64), (1.12, 1.3, 48), (1.08, 1.15, 48), (1.15, 1.7, 48), (1.12, 1.3, 64)):
+            p = warp_plate(frame, q, pad, pad_y, hh)
+            imgs += [p, cv2.cvtColor(CLAHE.apply(cv2.cvtColor(p, cv2.COLOR_BGR2GRAY)), cv2.COLOR_GRAY2BGR)]
+    best, halves = (None, None, None), collections.defaultdict(set)
+    for txt, sc in ocr_rec_batch(imgs):
+        txt = re.sub(r"[^A-Z0-9]", "", str(txt).upper())
+        if len(txt) < 3 or float(sc) < 0.4:
+            continue
+        vid, how = match_plate(txt)
+        if how == "full":
+            return vid, how, txt
+        if vid:
+            halves[vid].add(canon(txt))
+            if len({h[:3] for h in halves[vid]}) >= 2:
+                return vid, "full", "+".join(sorted(halves[vid]))
+            if best[0] is None:
+                best = (vid, how, txt)
+        elif PLATE_RE.match(txt) and best[2] is None:
+            best = (None, None, txt)
+    return best
+
+
+def dw_vname(tr):
+    k = tr["id"]
+    if k in VEH:
+        return VEH[k]["nickname"] + (f" ({VEH[k]['plate']})" if VEH[k].get("plate") else "")
+    return f"Vehicle with plate {tr['text']}" if tr["text"] else "A vehicle"
+
+
+def dw_vevent(tr, action, frame, b, t):
+    """One driveway vehicle event: approaching, parked, already parked, pulling out, left, identified."""
+    C = S["driveway"]
+    where = C["name"].lower()
+    text = {"approaching": f"{dw_vname(tr)} approaching the {where}", "parked": f"{dw_vname(tr)} parked in the {where}",
+            "is_parked": f"{dw_vname(tr)} is parked in the {where}", "pulling_out": f"{dw_vname(tr)} pulling out of the {where}",
+            "left": f"{dw_vname(tr)} left the {where}", "identified": f"{dw_vname(tr)} identified in the {where}"}[action]
+    sid = snapshot(frame, b) if frame is not None else tr.get("snap")
+    tr["snap"] = sid
+    k = tr["id"]
+    if action != "left":
+        with slock:
+            st["sightings"].insert(0, {"id": sid, "kind": "vehicle", "count": 1, "time": ts(t, day=True), "t": t, "camera": "driveway",
+                                       "name": VEH[k]["nickname"] if k in VEH else (tr["text"] or None), "plate": tr["text"], "action": action})
+            del st["sightings"][120:]
+    event("vehicle", text, snap=sid, camera="driveway", vehicle=k, plate=tr["text"], action=action)
+
+
+def dw_motion(tr, t, diag):
+    """(moving, direction): bottom-centre travel over the last 2 s; direction +1 = towards the camera."""
+    h = [x for x in tr["hist"] if t - x[0] <= 2.0]
+    if len(h) < 2:
+        return False, 0
+    dx, dy = h[-1][1] - h[0][1], h[-1][2] - h[0][2]
+    moving = (dx * dx + dy * dy) ** 0.5 > S["driveway"].get("move_fraction", 0.025) * diag
+    return moving, (1 if dy > 0 else -1)
+
+
+def dw_step(frame):
+    t = now()
+    D, C = S["detection"], S["driveway"]
+    poly = dw_area(frame)
+    dets = detect(frame)
+    out = frame.copy()
+    h, w = frame.shape[:2]
+    diag = (w * w + h * h) ** 0.5
+    lw = max(2, w // 400)
+    people = merge([(l, b, s) for l, b, s in dets if l == "person" and s >= D["person_threshold"] and dw_inside(poly, b)])
+    vb = merge([(l, b, s) for l, b, s in dets if l in ("car", "truck", "bus") and s >= D["vehicle_threshold"]
+                and (b[2] - b[0]) * (b[3] - b[1]) > 0.01 * w * h and dw_inside(poly, b)])   # keep big boxes: cars park nose to tail here
+    # people: a known face is announced on its first match; the generic "person" event only when no face was named
+    if people and t - dw["face_t"] > 8:
+        dw["faces"].clear()
+    for _, b, sc in people:
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), COL["person"], lw * 2)
+        cv2.putText(out, f"person {sc:.2f}", (int(b[0]) + 6, int(b[1]) + 34), cv2.FONT_HERSHEY_SIMPLEX, 1.2, COL["person"], 3)
+    if people and len(faces["embs"]):
+        dw["face_t"] = t
+        for _, b, _ in people:
+            name, sc, fb = face_id(frame, b)
+            if fb is None:
+                continue
+            col = (60, 220, 120) if name else (200, 200, 200)
+            cv2.rectangle(out, (int(fb[0]), int(fb[1])), (int(fb[2]), int(fb[3])), col, lw)
+            if not name:
+                continue
+            cv2.putText(out, f"{name} {sc:.2f}", (int(fb[0]), int(fb[1]) - 12), cv2.FONT_HERSHEY_SIMPLEX, 1.2, col, 3)
+            dw["faces"][name] += 1
+            who["seen"][name] = t
+            with slock:
+                st["people_seen"][name] = t
+            if dw["faces"][name] >= S["faces"].get("min_matches", 1) and t - who["announced"].get(name, 0) > D["person_cooldown"] * 5:
+                who["announced"][name] = t   # shared with the garage camera: one announcement per visit
+                sid = snapshot(frame, b)
+                with slock:
+                    st["sightings"].insert(0, {"id": sid, "kind": "person", "count": 1, "time": ts(t, day=True), "t": t,
+                                               "camera": "driveway", "name": name, "score": round(sc, 2)})
+                c_faces.labels(name).inc()
+                event("face", f"{name} is in the {C['name'].lower()}", snap=sid, person=name, camera="driveway", score=round(sc, 2))
+    dw["streak"]["person"] = dw["streak"]["person"] + 1 if people else 0
+    if people and dw["streak"]["person"] >= D["min_frames"]:
+        if t - dw["last_sight"]["person"] > D["person_cooldown"] and not dw["faces"]:
+            box = max((b for _, b, _ in people), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+            sid = snapshot(frame, box)
+            with slock:
+                st["sightings"].insert(0, {"id": sid, "kind": "person", "count": len(people), "time": ts(t, day=True), "t": t,
+                                           "camera": "driveway", "box": [round(v) for v in box]})
+                del st["sightings"][120:]
+            c_seen.labels("person").inc()
+            event("person", f"{len(people) if len(people) > 1 else ''} {'People' if len(people) > 1 else 'Person'} in the {C['name'].lower()}".strip(),
+                  snap=sid, camera="driveway")
+        dw["last_sight"]["person"] = t
+    # vehicles: IoU tracks; a track that vanished recently at the same place is the same (parked) vehicle
+    seen_now, quiet = [], t - dw.get("started", t) < 60   # just (re)started: parked vehicles are learned, not announced
+    for _, b, sc in vb:
+        tr = max(dw["tracks"], key=lambda x: iou(x["box"], b), default=None)
+        if tr is None or iou(tr["box"], b) < 0.3:
+            old = max(dw["gone"], key=lambda x: iou(x["box"], b), default=None)
+            if old is not None and iou(old["box"], b) >= 0.5:
+                dw["gone"].remove(old); tr = old
+            else:
+                tr = {"box": b, "votes": collections.Counter(), "texts": collections.Counter(), "id": None, "text": None,
+                      "ocr_t": 0.0, "ocr_n": 0, "first": t, "first_box": b, "hist": collections.deque(maxlen=40),
+                      "state": None, "still_since": t, "move_since": None, "dir": 0, "named": False}
+            dw["tracks"].append(tr)
+        if iou(tr["first_box"], b) < 0.6:   # it moved: read the plate again
+            tr["first_box"], tr["ocr_n"] = b, 0
+        tr.update(box=b, last=t)
+        tr["hist"].append((t, (b[0] + b[2]) / 2, b[3]))
+        seen_now.append(tr)
+        if tr["id"] is None and tr["ocr_n"] < 25 and t - tr["ocr_t"] >= VEH_OCR_INTERVAL:
+            tr["ocr_t"] = t; tr["ocr_n"] += 1
+            try:
+                vid, how, txt = dw_plate(frame, b)
+            except Exception as e:
+                vid = how = txt = None; print("driveway ocr error:", repr(e), flush=True)
+            if txt:
+                print(f"driveway plate read: {txt} -> {vid or '-'} ({how or 'unregistered'})", flush=True)
+            if vid:
+                tr["votes"][vid] += 2 if how == "full" else 1
+            elif txt:
+                tr["texts"][txt] += 1
+            top = tr["votes"].most_common(1)
+            if top and top[0][1] >= 2:
+                tr["id"] = top[0][0]; c_plates.labels(tr["id"]).inc()
+            tt = tr["texts"].most_common(1)
+            if tt and tt[0][1] >= 2 and not tr["id"]:
+                tr["text"] = tt[0][0]
+        moving, d = dw_motion(tr, t, diag)
+        if moving:
+            tr["still_since"] = None
+            tr["move_since"] = tr["move_since"] or t
+            tr["dir"] = d
+        else:
+            tr["move_since"] = None
+            tr["still_since"] = tr["still_since"] or t
+        age, park_s = t - tr["first"], C.get("park_seconds", 10)
+        if tr["state"] is None:
+            if moving and t - tr["move_since"] >= 1.0 and (tr["id"] or tr["text"] or t - tr["move_since"] >= 3):
+                tr["state"] = "moving"
+                dw_vevent(tr, "approaching" if tr["dir"] > 0 else "pulling_out", frame, b, t); tr["named"] = bool(tr["id"] or tr["text"])
+            elif not moving and age >= 4 and not tr["id"] and not tr["text"] and any(
+                    o is not tr and o["state"] == "parked" and (iou(o["box"], b) > 0.3 or inside(b, o["box"]) or inside(o["box"], b))
+                    for o in dw["tracks"] + dw["gone"]):
+                tr["state"], tr["named"] = "parked", True   # a re-fitted box of a vehicle already known to be parked here
+                old = next(o for o in dw["tracks"] + dw["gone"] if o is not tr and o["state"] == "parked"
+                           and (iou(o["box"], b) > 0.3 or inside(b, o["box"]) or inside(o["box"], b)))
+                tr["id"], tr["text"] = old["id"], old["text"]
+            elif not moving and age >= 4 and (tr["id"] or tr["text"] or age >= 20):
+                tr["state"] = "parked"
+                if not quiet:
+                    dw_vevent(tr, "is_parked", frame, b, t); tr["named"] = bool(tr["id"] or tr["text"])
+                else:
+                    tr["named"] = True
+        elif tr["state"] == "moving" and not moving and t - tr["still_since"] >= park_s:
+            tr["state"] = "parked"; dw_vevent(tr, "parked", frame, b, t); tr["named"] = bool(tr["id"] or tr["text"])
+        elif tr["state"] == "parked" and moving and t - tr["move_since"] >= 1.5:
+            tr["state"] = "moving"; dw_vevent(tr, "pulling_out", frame, b, t); tr["named"] = bool(tr["id"] or tr["text"])
+        elif tr["state"] and not tr["named"] and (tr["id"] or tr["text"]):
+            tr["named"] = True; dw_vevent(tr, "identified", frame, b, t)
+        label = dw_vname(tr) if (tr["id"] or tr["text"]) else "vehicle  reading..."
+        label += {"moving": "  moving", "parked": "  parked"}.get(tr["state"], "")
+        col = (48, 186, 120) if tr["id"] else ((0, 200, 255) if not tr["text"] else (90, 160, 255))
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), col, lw * 2)
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[0]) + 30 + 25 * len(label), int(b[1]) + 54), col, -1)
+        cv2.putText(out, label, (int(b[0]) + 12, int(b[1]) + 40), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (255, 255, 255), 3)
+    for x in dw["tracks"]:
+        if x not in seen_now and t - x.get("last", t) >= 6:
+            if x["state"] == "moving":   # drove out of view
+                dw_vevent(x, "left", None, None, t)
+            else:
+                dw["gone"].append(x)   # parked and hidden (someone in front of it): same vehicle when it reappears
+    dw["tracks"] = [x for x in dw["tracks"] if t - x.get("last", t) < 6]
+    dw["gone"] = [x for x in dw["gone"] if t - x.get("last", t) < 900][-20:]
+    dw["vehicles_now"] = [{"id": x["id"], "name": VEH[x["id"]]["nickname"] if x["id"] in VEH else None, "plate": x["text"], "state": x["state"]}
+                          for x in dw["tracks"] if x.get("last") == t]
+    dw["objects"] = {"person": len(people), "vehicles": len(vb)}
+    if poly is not None:
+        cv2.polylines(out, [poly], True, (90, 200, 160), lw)
+    return out
+
+
+def dw_ptz_home():
+    """Send a pan/tilt camera back to its saved ONVIF preset (Tapo: port 2020, same Camera Account as RTSP)."""
+    m = re.match(r"^\w+://([^:@/]+):([^@/]*)@([^:/]+)", DW_URL)
+    preset = str(S["driveway"].get("ptz_preset") or "")
+    if not m or not preset:
+        return
+    import base64, hashlib, secrets, urllib.parse
+    user, pw, host = urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2)), m.group(3)
+    nonce = secrets.token_bytes(16)
+    created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + pw.encode()).digest()).decode()
+    sec = ('<Security xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken>'
+           f'<Username>{user}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest}</Password>'
+           f'<Nonce>{base64.b64encode(nonce).decode()}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{created}</Created>'
+           '</UsernameToken></Security>')
+    body = (f'<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{S["driveway"].get("ptz_profile", "profile_1")}</ProfileToken>'
+            f'<PresetToken>{preset}</PresetToken></GotoPreset>')
+    env = f'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header>{sec}</s:Header><s:Body>{body}</s:Body></s:Envelope>'
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"http://{host}:2020/onvif/service", env.encode(),
+                                                      {"Content-Type": "application/soap+xml"}), timeout=8).read()
+    except Exception as e:
+        print("driveway ptz preset failed:", repr(e)[:200], flush=True)
+
+
+def dw_ptz_worker():
+    """A pan/tilt camera can be moved from its app or wander on its own; keep returning it to the preset."""
+    while True:
+        if dw_enabled() and S["driveway"].get("ptz_preset"):
+            dw_ptz_home()
+        time.sleep(max(60, 60 * float(S["driveway"].get("ptz_return_minutes", 10))))
+
+
+def dw_worker():
+    while True:
+        if not dw_enabled():
+            dw["up"] = False; time.sleep(5); continue
+        cap = cv2.VideoCapture(DW_URL, cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            dw["up"] = False; time.sleep(5); continue
+        print("driveway camera connected", flush=True)
+        dw["started"] = now()
+        last, t_win, n_win = 0.0, now(), 0
+        while dw_enabled():
+            if not cap.grab():
+                break
+            t = now()
+            if t - last < 1.0 / S["driveway"].get("fps", 3):
+                continue
+            last = t
+            ok, frame = cap.retrieve()
+            if not ok:
+                break
+            r = int(S["driveway"].get("rotate", 0)) % 360
+            if r in ROT:
+                frame = cv2.rotate(frame, ROT[r])
+            dw["raw"] = frame
+            t0 = now()
+            try:
+                out = dw_step(frame)
+            except Exception as e:
+                print("driveway step error:", repr(e), flush=True); out = frame
+            dt = now() - t0
+            n_win += 1
+            if t - t_win >= 5:
+                dw["fps"] = round(n_win / (t - t_win), 1); t_win, n_win = t, 0
+            dw.update(up=True, ms=int(dt * 1000))
+            fh, fw = out.shape[:2]
+            k = 1280 / max(fh, fw)
+            dw["jpg"] = cv2.imencode(".jpg", cv2.resize(out, (int(fw * k), int(fh * k)), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 68])[1].tobytes()
+        dw["up"] = False; cap.release(); time.sleep(2)
+
+
 # ---------------------------------------------------------------- captures ("Capture frame!")
-def capture(note=""):
+def capture(note="", cam="garage"):
     """Save the current full-resolution frame, the annotated view and what Heimdall knew at that moment."""
-    raw, ann = live.get("raw"), live.get("jpg")
+    src = dw if cam == "driveway" else live
+    raw, ann = src.get("raw"), src.get("jpg")
     if raw is None:
         raise RuntimeError("no camera frame yet")
     t = now()
@@ -1062,7 +1521,7 @@ def capture(note=""):
         open(f"{CAP_DIR}/{cid}.jpg", "wb").write(ann)
     with slock:
         meta = {"id": cid, "t": t, "time": ts(t, day=True), "date": datetime.datetime.fromtimestamp(t, TZ).strftime("%Y-%m-%d"),
-                "note": str(note)[:500], "resolution": f"{raw.shape[1]}x{raw.shape[0]}",
+                "note": str(note)[:500], "camera": "driveway" if cam == "driveway" else "garage", "resolution": f"{raw.shape[1]}x{raw.shape[0]}",
                 "door": {"open": st["door"]["open"], "closed_score": door["closed_score"], "open_score": door["open_score"], "dark": door["dark"]},
                 "objects": live.get("objects", {}), "plates": [{"text": i["text"], "vehicle": i["vid"]} for i in plates["items"]] if st["door"]["open"] else [],
                 "vehicles_home": [VEH[k]["nickname"] for k in at_home()],
@@ -1110,6 +1569,9 @@ def stats():
         return {"site": SITE, "version": VERSION, "device": DEVNAME, "detector": "RT-DETR v2 R18", "ocr": "PP-OCR (RapidOCR)", "time": ts(t),
                 "date": datetime.datetime.fromtimestamp(t, TZ).strftime("%A %b %d"),
                 "camera": {"up": live["up"], "fps": live["fps"], "ms": live["ms"]},
+                "cameras": [{"id": "garage", "name": "Garage", "up": live["up"], "fps": live["fps"], "ms": live["ms"], "objects": live["objects"]}]
+                + ([{"id": "driveway", "name": S["driveway"]["name"], "up": dw["up"], "fps": dw["fps"], "ms": dw["ms"], "objects": dw["objects"],
+                     "vehicles": dw["vehicles_now"]}] if dw_enabled() else []),
                 "door": {"open": d["open"], "since": ts(d["since"], day=True) if d.get("since") else None,
                          "for": fmt(t - d["since"]) if d.get("since") else None, "closed_score": door["closed_score"],
                          "open_score": door["open_score"], "refs": {k: len(v) for k, v in refs.items()}},
@@ -1150,7 +1612,8 @@ def public_settings():
     s = copy.deepcopy(S)
     s["vehicles"] = [{k: v[k] for k in ("id", "nickname", "make", "model", "year", "color", "plate", "parks", "spot")} for v in VEH.values()]
     host = re.sub(r"^\w+://(?:[^@/]*@)?", "", URL).split("/")[0]   # never show camera credentials
-    return {"settings": s, "camera": host, "event_kinds": EVENT_KINDS, "data_dir": DATA,
+    dw_host = re.sub(r"^\w+://(?:[^@/]*@)?", "", DW_URL).split("/")[0] if DW_URL else None
+    return {"settings": s, "camera": host, "driveway_camera": dw_host, "event_kinds": EVENT_KINDS, "data_dir": DATA,
             "sources": {"config_file": CONFIG_FILE if os.path.exists(CONFIG_FILE) else None, "saved": os.path.exists(SETTINGS_FILE)}}
 
 
@@ -1175,9 +1638,10 @@ class H(BaseHTTPRequestHandler):
         elif p == "/api/settings":
             self.jsend(200, public_settings())
         elif p == "/frame.jpg":
-            self.send(200, live["jpg"], "image/jpeg") if live["jpg"] else self.send(503, b"no frame", "text/plain")
-        elif p == "/raw.jpg":  # full-resolution camera frame (calibration, debugging)
-            raw = live.get("raw")
+            jpg = (dw if "cam=driveway" in self.path else live)["jpg"]
+            self.send(200, jpg, "image/jpeg") if jpg else self.send(503, b"no frame", "text/plain")
+        elif p == "/raw.jpg":  # full-resolution camera frame (calibration, debugging); ?cam=driveway for the outdoor camera
+            raw = (dw if "cam=driveway" in self.path else live).get("raw")
             self.send(200, cv2.imencode(".jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes(), "image/jpeg") if raw is not None else self.send(503, b"no frame", "text/plain")
         elif p == "/api/plates":
             self.jsend(200, {"t": ts(plates["t"]) if plates["t"] else None, "passes": plates["n"], "items": plates["items"]})
@@ -1244,7 +1708,8 @@ class H(BaseHTTPRequestHandler):
             self.jsend(200, {"ok": True} | public_settings())
         elif p == "/api/capture":
             try:
-                self.jsend(200, {"ok": True, "capture": capture((self.body() or {}).get("note", ""))})
+                b = self.body() or {}
+                self.jsend(200, {"ok": True, "capture": capture(b.get("note", ""), b.get("camera", "garage"))})
             except (RuntimeError, json.JSONDecodeError) as e:
                 self.jsend(503, {"ok": False, "error": str(e)})
         elif p == "/api/captures/note":
@@ -1366,5 +1831,7 @@ if __name__ == "__main__":
     start_http_server(9100)
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=ocr_worker, daemon=True).start()
+    threading.Thread(target=dw_worker, daemon=True).start()
+    threading.Thread(target=dw_ptz_worker, daemon=True).start()
     threading.Thread(target=faces_worker, daemon=True).start()
     ThreadingHTTPServer(("", 8080), H).serve_forever()

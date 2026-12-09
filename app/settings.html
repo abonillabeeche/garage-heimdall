@@ -54,10 +54,16 @@
  <section class="card"><h2>Camera areas</h2>
   <p class="help">Draw on the live frame. <b>Door</b>: the door opening only (compared with the open/closed references; changing it re-scores them, so re-calibrate afterwards).
    <b>Parking</b>: where vehicles stand when the door is open; it is split into equal spots, left to right.</p>
-  <div class="areas"><div><div class="seg"><button id="m-door" class="on" onclick="mode('door')">Door area</button><button id="m-parking" onclick="mode('parking')">Parking area</button>
+  <div class="areas"><div><div class="seg"><button id="m-door" class="on" onclick="mode('door')">Door area</button><button id="m-parking" onclick="mode('parking')">Parking area</button><button id="m-driveway" onclick="mode('driveway')" style="display:none">Driveway area</button>
     <button class="ghost" onclick="refreshFrame()">↻ New frame</button></div>
     <div class="canvas-wrap"><img id="frame" alt="camera frame"><canvas id="cv" width="1280" height="720"></canvas></div></div>
-   <div><label>Spots (left to right, comma separated)<input id="spots" placeholder="left, right"></label>
+   <div id="dwpanel" style="display:none"><p class="help"><b>Driveway</b> (outdoor camera): click to add the corners of the area to watch, in order around it.
+     A person or vehicle counts when its feet or tyres are inside. No points = the whole frame.</p>
+    <p><button class="ghost" onclick="dwUndo()">↶ Undo point</button> <button class="ghost" onclick="dwClear()">✕ Clear</button></p>
+    <label>Rotate the picture<select id="dw_rot"><option value="0">0°</option><option value="90">90° clockwise</option><option value="180">180°</option><option value="270">270° clockwise</option></select></label>
+    <label>Seconds still before "parked"<input id="dw_park" type="number" min="3" max="120"></label>
+    <p class="muted">Driveway <code id="dw_v"></code></p></div>
+   <div id="gpanel"><label>Spots (left to right, comma separated)<input id="spots" placeholder="left, right"></label>
     <p class="muted">Door <code id="door_v"></code><br>Parking <code id="park_v"></code></p>
     <p class="muted">Tip: open the door before drawing the parking area so you can see where the vehicles stand.</p></div></div></section>
 
@@ -73,8 +79,8 @@
    <label>Departure window (s)<input type="number" id="d_dep" min="10" max="600"></label></div>
   <p class="muted">Departure window: a vehicle that was home and is not seen during this long before the door closes is logged as left.</p></section>
 
- <section class="card"><h2>Pets</h2><p class="help">Optional. Your pets, so a sighting can say who it probably was. Naming is a best guess from colour frames only (not infrared): with two pets of one species, one with white markings (face, paws, chest) and one without, the white-fur share of the box decides. If only cats (or only dogs) are ticked under Detection, a “dog” is read as a cat and the other way round. Objects that are read as a pet but never move (a fan, a bag) are ignored automatically after a minute, or right away with “Not a pet” on the dashboard.</p>
-  <table><thead><tr><th>Name</th><th>Species</th><th>White markings</th><th></th></tr></thead><tbody id="prows"></tbody></table>
+ <section class="card"><h2>Pets</h2><p class="help">Optional. Your pets, so a sighting can say who it probably was. Naming is a best guess from colour frames only (not infrared): a pet marked <b>orange</b> is named when the box is mostly orange fur; among the others, with one pet with white markings (face, paws, chest) and one without, the white-fur share of the box decides. If only cats (or only dogs) are ticked under Detection, a “dog” is read as a cat and the other way round. Objects that are read as a pet but never move (a fan, a bag) are ignored automatically after a minute, or right away with “Not a pet” on the dashboard.</p>
+  <table><thead><tr><th>Name</th><th>Species</th><th>White markings</th><th>Coat</th><th></th></tr></thead><tbody id="prows"></tbody></table>
   <div style="margin-top:10px"><button class="ghost" onclick="prow({species:'cat'})">+ Add pet</button></div></section>
 
  <section class="card"><h2>Face recognition</h2><p class="help">Optional. Matches faces against a Qdrant collection of SFace (128-D) embeddings with a <code>name</code> payload, for example the faces a Reachy Mini robot has enrolled. Nothing is enrolled from here.</p>
@@ -123,8 +129,9 @@ function prow(p){
   tr.innerHTML = `<td><input class="p-name" value="${(p.name || '').replace(/"/g, '&quot;')}" placeholder="Whiskers"></td>
     <td><select class="p-sp"><option value="cat">cat</option><option value="dog">dog</option></select></td>
     <td><label class="chk"><input type="checkbox" class="p-white" ${p.white_markings ? 'checked' : ''}> white face / paws</label></td>
+    <td><select class="p-coat"><option value="">any coat</option><option value="orange">orange</option></select></td>
     <td><button class="ghost" onclick="this.closest('tr').remove()">✕</button></td>`;
-  tr.querySelector('.p-sp').value = p.species || 'cat';
+  tr.querySelector('.p-sp').value = p.species || 'cat'; tr.querySelector('.p-coat').value = p.coat || '';
   $('prows').appendChild(tr);
 }
 function addVehicle(){ vrow({parks: 'back-in'}); }
@@ -134,6 +141,8 @@ function fill(d){
   $('src').textContent = (d.sources.saved ? 'saved settings' : 'defaults') + (d.sources.config_file ? ' + ' + d.sources.config_file : '');
   $('site_name').value = S.site.name; $('site_tz').value = S.site.timezone;
   $('spots').value = S.areas.spots.join(', ');
+  HAS_DW = !!d.driveway_camera; $('m-driveway').style.display = HAS_DW ? '' : 'none';
+  if (S.driveway){ $('dw_rot').value = String(S.driveway.rotate || 0); $('dw_park').value = S.driveway.park_seconds || 10; }
   $('vrows').innerHTML = ''; S.vehicles.forEach(vrow);
   const D = S.detection;
   $('d_people').checked = D.people; $('d_cats').checked = D.cats; $('d_dogs').checked = D.dogs;
@@ -162,11 +171,14 @@ function collect(){
       spot: tr.querySelector('.v-spot').value || null, color: tr.querySelector('.v-color').value, ...(tr.dataset.id ? {id: tr.dataset.id} : {})
     })).filter(v => v.nickname || v.model || v.plate),
     areas: {door: S.areas.door.map(x => +x.toFixed(3)), parking: S.areas.parking.map(x => +x.toFixed(3)), spots: spotList()},
+    driveway: Object.assign({}, S.driveway, {area: (S.driveway.area || []).map(p => p.map(x => +x.toFixed(3))),
+      rotate: Number($('dw_rot').value), park_seconds: Number($('dw_park').value) || 10}),
     detection: {fps: num('d_fps'), people: $('d_people').checked, cats: $('d_cats').checked, dogs: $('d_dogs').checked,
       person_threshold: num('d_pth'), vehicle_threshold: num('d_vth'), person_cooldown: num('d_pcd'), pet_cooldown: num('d_petcd'),
       departure_window: num('d_dep'), min_frames: num('d_minf')},
     pets: [...$('prows').querySelectorAll('tr')].map(tr => ({name: tr.querySelector('.p-name').value.trim(),
-      species: tr.querySelector('.p-sp').value, white_markings: tr.querySelector('.p-white').checked})).filter(p => p.name),
+      species: tr.querySelector('.p-sp').value, white_markings: tr.querySelector('.p-white').checked,
+      ...(tr.querySelector('.p-coat').value ? {coat: tr.querySelector('.p-coat').value} : {})})).filter(p => p.name),
     faces: {enabled: $('f_on').checked, qdrant_url: $('f_url').value.trim(), collection: $('f_col').value.trim() || 'face_embeddings',
       threshold: num('f_th'), min_face_px: num('f_min'), aliases, refresh_seconds: S.faces.refresh_seconds || 120},
     summary: {llm_url: $('s_url').value.trim(), model: $('s_model').value.trim()},
@@ -186,8 +198,27 @@ async function resetAll(){
 async function testHook(){ const d = await (await fetch('/api/webhook/test', {method: 'POST'})).json(); toast(d.ok ? 'Test sent' : d.error, d.ok); }
 // ---- area editor
 const cv = $('cv'), ctx = cv.getContext('2d');
-function mode(m){ areaMode = m; $('m-door').classList.toggle('on', m === 'door'); $('m-parking').classList.toggle('on', m === 'parking'); draw(); }
-function refreshFrame(){ $('frame').src = '/raw.jpg?t=' + Date.now(); }
+let HAS_DW = false;
+function mode(m){
+  const was = areaMode === 'driveway'; areaMode = m;
+  ['door', 'parking', 'driveway'].forEach(k => $('m-' + k).classList.toggle('on', m === k));
+  $('dwpanel').style.display = m === 'driveway' ? '' : 'none'; $('gpanel').style.display = m === 'driveway' ? 'none' : '';
+  if (was !== (m === 'driveway')) refreshFrame();
+  draw();
+}
+function refreshFrame(){ $('frame').src = (areaMode === 'driveway' ? '/raw.jpg?cam=driveway&t=' : '/raw.jpg?t=') + Date.now(); }
+function dwUndo(){ (S.driveway.area || []).pop(); draw(); }
+function dwClear(){ S.driveway.area = []; draw(); }
+function drawDw(){
+  const a = S.driveway.area || [];
+  $('dw_v').textContent = a.length ? JSON.stringify(a.map(p => p.map(x => +x.toFixed(3)))) : 'whole frame';
+  if (!a.length) return;
+  ctx.save(); ctx.strokeStyle = '#30ba78'; ctx.fillStyle = '#30ba7833'; ctx.lineWidth = 4;
+  ctx.beginPath(); a.forEach(([x, y], i) => i ? ctx.lineTo(x * cv.width, y * cv.height) : ctx.moveTo(x * cv.width, y * cv.height));
+  if (a.length > 2) { ctx.closePath(); ctx.fill(); } ctx.stroke();
+  ctx.fillStyle = '#ffc65c'; a.forEach(([x, y]) => { ctx.beginPath(); ctx.arc(x * cv.width, y * cv.height, 9, 0, 7); ctx.fill(); });
+  ctx.restore();
+}
 function rect(r, col, label, dashed, bottom){
   const [x1, y1, x2, y2] = [r[0] * cv.width, r[1] * cv.height, r[2] * cv.width, r[3] * cv.height];
   ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 4; if (dashed) ctx.setLineDash([12, 8]);
@@ -197,6 +228,7 @@ function rect(r, col, label, dashed, bottom){
 function draw(){
   if (!S) return;
   ctx.clearRect(0, 0, cv.width, cv.height);
+  if (areaMode === 'driveway') return drawDw();
   const p = S.areas.parking, n = Math.max(1, spotList().length);
   rect(p, '#30ba78', 'parking', areaMode !== 'parking', true);
   ctx.save(); ctx.strokeStyle = '#30ba78'; ctx.lineWidth = 2; ctx.setLineDash([6, 6]); ctx.fillStyle = '#90ebcd'; ctx.font = '22px Arial';
@@ -210,7 +242,9 @@ function draw(){
 let drag = null;
 function pos(e){ const b = cv.getBoundingClientRect(); const t = e.touches ? e.touches[0] : e;
   return [Math.min(1, Math.max(0, (t.clientX - b.left) / b.width)), Math.min(1, Math.max(0, (t.clientY - b.top) / b.height))]; }
-cv.addEventListener('pointerdown', e => { drag = pos(e); cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointerdown', e => {
+  if (areaMode === 'driveway') { (S.driveway.area = S.driveway.area || []).push(pos(e)); draw(); return; }
+  drag = pos(e); cv.setPointerCapture(e.pointerId); });
 cv.addEventListener('pointermove', e => { if (!drag) return; const q = pos(e);
   const r = [Math.min(drag[0], q[0]), Math.min(drag[1], q[1]), Math.max(drag[0], q[0]), Math.max(drag[1], q[1])];
   if (r[2] - r[0] > 0.02 && r[3] - r[1] > 0.02) { S.areas[areaMode] = r; draw(); } });
