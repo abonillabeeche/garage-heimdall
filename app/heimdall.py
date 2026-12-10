@@ -66,7 +66,7 @@ DEFAULTS = {
     "notifications": {"webhook_url": "", "events": ["arrival", "departure", "face"], "public_url": ""},
     "driveway": {"enabled": True, "name": "Driveway", "rotate": 0, "area": [], "fps": 3,
                  "ptz_preset": "", "ptz_profile": "profile_1", "ptz_return_minutes": 10,
-                 "park_seconds": 10, "move_fraction": 0.025},
+                 "park_seconds": 10, "move_fraction": 0.04},
     "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500},
 }
 EVENT_KINDS = ["door", "arrival", "departure", "absent", "person", "pet", "face", "vehicle", "capture"]
@@ -473,30 +473,33 @@ def load_appearance():
     print("appearance references:", {k: len(v) for k, v in appear["refs"].items()}, flush=True)
 
 
-def save_appearance():
-    tmp = APPEAR_FILE + ".tmp"
-    json.dump(appear, open(tmp, "w")); os.replace(tmp, APPEAR_FILE)
+def save_appearance(store=None, path=None):
+    store, path = store or appear, path or APPEAR_FILE
+    tmp = path + ".tmp"
+    json.dump(store, open(tmp, "w")); os.replace(tmp, path)
 
 
-def appear_learn(vid, vec, src):
-    """Keep vec as a reference for vid unless it duplicates one. Manual and capture labels outlive automatic ones."""
+def appear_learn(vid, vec, src, store=None, path=None):
+    """Keep vec as a reference for vid unless it duplicates one. Manual and capture labels outlive automatic ones.
+    store/path select another camera's references (the driveway camera keeps its own: other angle, other light)."""
+    store = store or appear
     if vec is None or vid not in VEH:
         return False
-    refs = appear["refs"].setdefault(vid, [])
+    refs = store["refs"].setdefault(vid, [])
     if any(float(np.dot(vec, np.asarray(r["v"]))) > 0.985 for r in refs):
         return False
     refs.append({"v": [round(float(x), 5) for x in vec], "src": src, "t": int(now())})
     while len(refs) > APPEAR_REFS:
         auto = [i for i, r in enumerate(refs) if r["src"] == "plate"]
         refs.pop(auto[0] if auto else 0)
-    save_appearance()
+    save_appearance(store, path)
     return True
 
 
-def appear_scores(vec, cands=None):
+def appear_scores(vec, cands=None, store=None):
     """{vehicle id: score}, score = mean of the 3 best reference similarities, for vehicles that have references."""
     out = {}
-    for vid, refs in appear["refs"].items():
+    for vid, refs in (store or appear)["refs"].items():
         if vid in VEH and refs and (cands is None or vid in cands):
             sims = sorted((float(np.dot(vec, np.asarray(r["v"]))) for r in refs), reverse=True)[:3]
             out[vid] = sum(sims) / len(sims)
@@ -1098,6 +1101,18 @@ def worker():
 # vehicles, reads plates on each vehicle (registered ones are named; others are logged as text) and keeps one
 # event per visit: a car parked on the driveway for hours is one event, not one per minute.
 DW_URL = os.environ.get("DRIVEWAY_URL", "")
+DW_APPEAR_FILE = f"{DATA}/appearance-driveway.json"
+dw_appear = {"refs": {}}   # the driveway camera's own vehicle looks, learned from its plate reads
+
+
+def load_dw_appearance():
+    try:
+        dw_appear["refs"] = json.load(open(DW_APPEAR_FILE)).get("refs", {})
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print("appearance-driveway.json ignored:", e, flush=True)
+    print("driveway appearance references:", {k: len(v) for k, v in dw_appear["refs"].items()}, flush=True)
 ROT = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 dw = {"jpg": None, "raw": None, "up": False, "fps": 0.0, "ms": 0, "objects": {}, "tracks": [], "gone": [],
       "streak": collections.Counter(), "last_sight": collections.defaultdict(float), "faces": collections.Counter(),
@@ -1256,6 +1271,8 @@ def dw_plate(frame, b):
 def dw_vname(tr):
     k = tr["id"]
     if k in VEH:
+        if tr.get("how") == "appearance":
+            return VEH[k]["nickname"] + " (by look)"
         return VEH[k]["nickname"] + (f" ({VEH[k]['plate']})" if VEH[k].get("plate") else "")
     return f"Vehicle with plate {tr['text']}" if tr["text"] else "A vehicle"
 
@@ -1279,13 +1296,15 @@ def dw_vevent(tr, action, frame, b, t):
 
 
 def dw_motion(tr, t, diag):
-    """(moving, direction): bottom-centre travel over the last 2 s; direction +1 = towards the camera."""
+    """(moving, direction) over the last 2 s; direction +1 = towards the camera. Moving needs the bottom-centre to
+    travel AND the box to stop overlapping where it was: a box re-fitted by headlights, the garage light or someone
+    walking past shifts a little but still overlaps itself."""
     h = [x for x in tr["hist"] if t - x[0] <= 2.0]
-    if len(h) < 2:
+    if len(h) < 2 or t - h[0][0] < 1.2:
         return False, 0
     dx, dy = h[-1][1] - h[0][1], h[-1][2] - h[0][2]
-    moving = (dx * dx + dy * dy) ** 0.5 > S["driveway"].get("move_fraction", 0.025) * diag
-    return moving, (1 if dy > 0 else -1)
+    travelled = (dx * dx + dy * dy) ** 0.5 > S["driveway"].get("move_fraction", 0.04) * diag
+    return travelled and iou(h[0][3], h[-1][3]) < 0.8, (1 if dy > 0 else -1)
 
 
 def dw_step(frame):
@@ -1351,14 +1370,16 @@ def dw_step(frame):
             if old is not None and iou(old["box"], b) >= 0.5:
                 dw["gone"].remove(old); tr = old
             else:
-                tr = {"box": b, "votes": collections.Counter(), "texts": collections.Counter(), "id": None, "text": None,
+                tr = {"box": b, "votes": collections.Counter(), "texts": collections.Counter(), "id": None, "text": None, "how": None,
                       "ocr_t": 0.0, "ocr_n": 0, "first": t, "first_box": b, "hist": collections.deque(maxlen=40),
                       "state": None, "still_since": t, "move_since": None, "dir": 0, "named": False}
             dw["tracks"].append(tr)
         if iou(tr["first_box"], b) < 0.6:   # it moved: read the plate again
             tr["first_box"], tr["ocr_n"] = b, 0
         tr.update(box=b, last=t)
-        tr["hist"].append((t, (b[0] + b[2]) / 2, b[3]))
+        occluded = any(iou(pb, b) > 0.05 or inside(pb, b) for _, pb, _ in people)
+        if not occluded:   # someone in front of a parked car re-fits its box: not a move
+            tr["hist"].append((t, (b[0] + b[2]) / 2, b[3], b))
         seen_now.append(tr)
         if tr["id"] is None and tr["ocr_n"] < 25 and t - tr["ocr_t"] >= VEH_OCR_INTERVAL:
             tr["ocr_t"] = t; tr["ocr_n"] += 1
@@ -1374,10 +1395,37 @@ def dw_step(frame):
                 tr["texts"][txt] += 1
             top = tr["votes"].most_common(1)
             if top and top[0][1] >= 2:
-                tr["id"] = top[0][0]; c_plates.labels(tr["id"]).inc()
+                tr["id"], tr["how"] = top[0][0], "plate"; c_plates.labels(tr["id"]).inc()
+                for o in dw["tracks"] + dw["gone"]:   # a plate read wins over a name another box got by look
+                    if o is not tr and o["id"] == tr["id"]:
+                        o["id"], o["how"], o["named"] = None, None, False
+        if tr["id"] is None and t - tr.get("emb_t", 0.0) >= 2.0 and tr["ocr_n"] >= 3:
+            tr["emb_t"] = t
+            try:
+                vec = embed(frame, b)
+            except Exception as e:
+                vec = None; print("driveway embed error:", repr(e), flush=True)
+            taken = {o["id"] for o in dw["tracks"] if o is not tr and o["id"]}
+            sc = appear_scores(vec, [k for k in VEH if k not in taken], dw_appear) if vec is not None else {}
+            if sc:
+                best = max(sc, key=sc.get)
+                second = max([v for k, v in sc.items() if k != best], default=0.0)
+                tr["look"] = {k: round(v, 3) for k, v in sc.items()}
+                if sc[best] >= APPEAR_MIN and sc[best] - second >= APPEAR_MARGIN:
+                    tr["look_votes"] = tr.get("look_votes", collections.Counter()); tr["look_votes"][best] += 1
+                    if tr["look_votes"][best] >= 3:   # three strong looks in a row-ish, like the garage camera
+                        tr["id"], tr["how"] = best, "appearance"
             tt = tr["texts"].most_common(1)
             if tt and tt[0][1] >= 2 and not tr["id"]:
                 tr["text"] = tt[0][0]
+        if tr.get("how") == "plate" and tr.get("learned", 0) < 6 and t - tr.get("learn_t", 0.0) >= 3.0:
+            tr["learn_t"] = t   # a plate-confirmed visit teaches this camera the vehicle's look, a few poses per visit
+            try:
+                if appear_learn(tr["id"], embed(frame, b), "plate", dw_appear, DW_APPEAR_FILE):
+                    tr["learned"] = tr.get("learned", 0) + 1
+                    print(f"driveway look learned: {tr['id']} ({len(dw_appear['refs'].get(tr['id'], []))} refs)", flush=True)
+            except Exception as e:
+                print("driveway learn error:", repr(e), flush=True)
         moving, d = dw_motion(tr, t, diag)
         if moving:
             tr["still_since"] = None
@@ -1388,16 +1436,12 @@ def dw_step(frame):
             tr["still_since"] = tr["still_since"] or t
         age, park_s = t - tr["first"], C.get("park_seconds", 10)
         if tr["state"] is None:
-            if moving and t - tr["move_since"] >= 1.0 and (tr["id"] or tr["text"] or t - tr["move_since"] >= 3):
+            if moving and t - tr["move_since"] >= 1.5 and (tr["id"] or tr["text"] or t - tr["move_since"] >= 3):
                 tr["state"] = "moving"
                 dw_vevent(tr, "approaching" if tr["dir"] > 0 else "pulling_out", frame, b, t); tr["named"] = bool(tr["id"] or tr["text"])
             elif not moving and age >= 4 and not tr["id"] and not tr["text"] and any(
-                    o is not tr and o["state"] == "parked" and (iou(o["box"], b) > 0.3 or inside(b, o["box"]) or inside(o["box"], b))
-                    for o in dw["tracks"] + dw["gone"]):
-                tr["state"], tr["named"] = "parked", True   # a re-fitted box of a vehicle already known to be parked here
-                old = next(o for o in dw["tracks"] + dw["gone"] if o is not tr and o["state"] == "parked"
-                           and (iou(o["box"], b) > 0.3 or inside(b, o["box"]) or inside(o["box"], b)))
-                tr["id"], tr["text"] = old["id"], old["text"]
+                    o is not tr and o["state"] == "parked" and iou(o["box"], b) > 0.6 for o in dw["tracks"]):
+                tr["state"], tr["named"] = "parked", True   # a duplicate box on a vehicle already tracked here: stay quiet
             elif not moving and age >= 4 and (tr["id"] or tr["text"] or age >= 20):
                 tr["state"] = "parked"
                 if not quiet:
@@ -1406,7 +1450,7 @@ def dw_step(frame):
                     tr["named"] = True
         elif tr["state"] == "moving" and not moving and t - tr["still_since"] >= park_s:
             tr["state"] = "parked"; dw_vevent(tr, "parked", frame, b, t); tr["named"] = bool(tr["id"] or tr["text"])
-        elif tr["state"] == "parked" and moving and t - tr["move_since"] >= 1.5:
+        elif tr["state"] == "parked" and moving and t - tr["move_since"] >= 3:
             tr["state"] = "moving"; dw_vevent(tr, "pulling_out", frame, b, t); tr["named"] = bool(tr["id"] or tr["text"])
         elif tr["state"] and not tr["named"] and (tr["id"] or tr["text"]):
             tr["named"] = True; dw_vevent(tr, "identified", frame, b, t)
@@ -1424,7 +1468,8 @@ def dw_step(frame):
                 dw["gone"].append(x)   # parked and hidden (someone in front of it): same vehicle when it reappears
     dw["tracks"] = [x for x in dw["tracks"] if t - x.get("last", t) < 6]
     dw["gone"] = [x for x in dw["gone"] if t - x.get("last", t) < 900][-20:]
-    dw["vehicles_now"] = [{"id": x["id"], "name": VEH[x["id"]]["nickname"] if x["id"] in VEH else None, "plate": x["text"], "state": x["state"]}
+    dw["vehicles_now"] = [{"id": x["id"], "name": VEH[x["id"]]["nickname"] if x["id"] in VEH else None, "plate": x["text"], "state": x["state"],
+                           "how": x.get("how"), "look": x.get("look", {}), "plate_votes": dict(x["votes"])}
                           for x in dw["tracks"] if x.get("last") == t]
     dw["objects"] = {"person": len(people), "vehicles": len(vb)}
     if poly is not None:
@@ -1571,7 +1616,7 @@ def stats():
                 "camera": {"up": live["up"], "fps": live["fps"], "ms": live["ms"]},
                 "cameras": [{"id": "garage", "name": "Garage", "up": live["up"], "fps": live["fps"], "ms": live["ms"], "objects": live["objects"]}]
                 + ([{"id": "driveway", "name": S["driveway"]["name"], "up": dw["up"], "fps": dw["fps"], "ms": dw["ms"], "objects": dw["objects"],
-                     "vehicles": dw["vehicles_now"]}] if dw_enabled() else []),
+                     "vehicles": dw["vehicles_now"], "appearance": {k: len(v) for k, v in dw_appear["refs"].items()}}] if dw_enabled() else []),
                 "door": {"open": d["open"], "since": ts(d["since"], day=True) if d.get("since") else None,
                          "for": fmt(t - d["since"]) if d.get("since") else None, "closed_score": door["closed_score"],
                          "open_score": door["open_score"], "refs": {k: len(v) for k, v in refs.items()}},
@@ -1824,6 +1869,7 @@ if __name__ == "__main__":
     apply_settings(load_settings())
     load_refs()
     load_appearance()
+    load_dw_appearance()
     for k in VEH:
         g_home.labels(k).set(int(bool(st["vehicles"][k].get("home"))))
     print(f"Garage Heimdall {VERSION} '{SITE}': RT-DETR on {DEVNAME}, vehicles {list(VEH)}", flush=True)

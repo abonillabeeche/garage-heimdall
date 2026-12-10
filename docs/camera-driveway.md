@@ -10,6 +10,7 @@ An optional outdoor camera outside the garage door. It runs its own, lighter pip
   - `left`: a moving vehicle drove out of view;
   - `identified`: the plate was read after the first event.
   A vehicle hidden for a moment (someone walking in front of it) keeps its identity and state.
+- **Look:** whenever a plate names a vehicle, the driveway camera stores a few embeddings of it (`DATA_DIR/appearance-driveway.json`, separate from the garage camera's references: other angle, other light). A vehicle whose plate can't be read (at night under infrared, or with no front plate) is then named "by look" after three strong matches, using the same `APPEAR_MIN` / `APPEAR_MARGIN` as the garage camera, and only among vehicles not already named in view.
 - **Plates:** the white plate is found by its shape and brightness in the lower part of each vehicle box, straightened to 2:1 and read (PP-OCR's text detector misses small plates seen at a slant through a wide-angle lens). The pieces either side of a state logo are joined. Registered plates name the vehicle; any other plate-like read (5 to 8 letters/digits, seen twice) is logged as text.
 - It doesn't touch the door state or "who is home": those stay with the garage camera.
 
