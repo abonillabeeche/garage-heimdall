@@ -1805,17 +1805,22 @@ class H(BaseHTTPRequestHandler):
             f = f"{CAP_DIR}/{cid}-raw.jpg"
             if not re.fullmatch(r"[0-9-]+", cid) or not os.path.exists(f) or not (isinstance(box, list) and len(box) == 4):
                 return self.jsend(400, {"ok": False, "error": "need an existing capture id and a box"})
+            try:   # a driveway capture teaches the driveway camera's own references
+                cam = json.load(open(f"{CAP_DIR}/{cid}.json")).get("camera", "garage")
+            except Exception:
+                cam = "garage"
+            store, path = (dw_appear, DW_APPEAR_FILE) if cam == "driveway" else (appear, APPEAR_FILE)
             vec = embed(cv2.imread(f), [float(v) for v in box])
             if vec is None:
                 return self.jsend(400, {"ok": False, "error": "box too small"})
-            scores = {k: round(v, 3) for k, v in sorted(appear_scores(vec).items(), key=lambda kv: -kv[1])}
+            scores = {k: round(v, 3) for k, v in sorted(appear_scores(vec, None, store).items(), key=lambda kv: -kv[1])}
             learned = False
             if not b.get("dry_run"):
                 if vid not in VEH:
                     return self.jsend(400, {"ok": False, "error": "unknown vehicle", "scores": scores})
-                learned = appear_learn(vid, vec, "capture")
-            self.jsend(200, {"ok": True, "scores_before": scores, "learned": learned,
-                             "references": {k: len(v) for k, v in appear["refs"].items()}})
+                learned = appear_learn(vid, vec, "capture", store, path)
+            self.jsend(200, {"ok": True, "camera": cam, "scores_before": scores, "learned": learned,
+                             "references": {k: len(v) for k, v in store["refs"].items()}})
         elif p == "/api/appearance/clear":
             vid = (self.body() or {}).get("vehicle")
             if vid:
