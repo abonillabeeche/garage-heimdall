@@ -3,6 +3,7 @@
 | Symptom | Cause / fix |
 |---|---|
 | Door shows OPEN but it's closed (or the reverse) | A wrong reference frame. Press the button for the real state. If it keeps happening, delete the newest file in `DATA_DIR/door/open/` (or `closed/`) and restart. Open references are never auto-learned. |
+| Door shows OPEN for hours, closed match stays near 0.1 (`GET /api/stats` → `door.closed_score`) | The camera view changed: a pan/tilt camera came back from a reboot aimed elsewhere, or it was moved. Every real door cycle then shows up as vehicles arriving and leaving. Set `camera.ptz_preset` so Heimdall puts it back. If the new aim is wanted, redraw `areas`, move the old files out of `DATA_DIR/door/open/` and `closed/`, and press the door buttons again. |
 | Door flips when the lights go off | Expected for a second or two: dark frames vote "uncertain" and need ~2.5 s of agreement. If it persists, calibrate once in infrared mode. |
 | Vehicles marked "away" although they're home | The door was believed open (bad reference) while it was closed. Away decisions are skipped when the cycle mostly looked closed; fix the references and the next real cycle restores them. |
 | Plate never read | Check `GET /api/plates` while the door is open: `text` shows what OCR read. Empty text means the plate is too small or blurred (move or zoom the camera, add light); vehicles without a plate read also get a per-vehicle contrast-boosted pass every `VEH_OCR_INTERVAL` s. Make sure the plate in Settings is right. |

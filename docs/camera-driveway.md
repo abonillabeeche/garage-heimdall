@@ -45,6 +45,6 @@ An optional outdoor camera outside the garage door. It runs its own, lighter pip
 
 Tapo pan/tilt models expose ONVIF PTZ on port 2020 with the same Camera Account. `RelativeMove` in the generic translation space works; the position isn't reported, and relative moves don't retrace exactly, so aim once and save a **preset** (`SetPreset`), then return to it with `GotoPreset`. Turn off the camera's own patrol/auto-tracking in the Tapo app, or it will wander away from the area you drew.
 
-Set `driveway.ptz_preset` to the preset token (for example `"1"`) and Heimdall sends the camera back to it at startup and every `ptz_return_minutes` (default 10), using the user and password from `DRIVEWAY_URL`. `ptz_profile` is the ONVIF media profile (`profile_1` on Tapo).
+Set `driveway.ptz_preset` to the preset's name as saved in the Tapo app (for example `"heimdall"`, case-insensitive; a token such as `"1"` also works). Heimdall looks the name up and sends the camera back to it at startup and every `ptz_return_minutes` (default 10), using the user and password from `DRIVEWAY_URL`. Looking it up by name means re-saving the preset in the app (which gives it a new token) needs no config change. `ptz_profile` is the ONVIF media profile (`profile_1` on Tapo). The garage camera has the same keys under `camera` (see [camera-tapo-c210.md](camera-tapo-c210.md)); `GET /api/stats` shows the result under `ptz`.
 
 A Tapo C520WS gives `stream1` at 2560×1440 and `stream2` at 640×360.

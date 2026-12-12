@@ -64,6 +64,8 @@ DEFAULTS = {
     "pets": [],   # [{"name": "Whiskers", "species": "cat", "white_markings": false}, ...] for best-effort naming in colour frames
     "summary": {"llm_url": os.environ.get("LLM_URL", ""), "model": os.environ.get("LLM_MODEL", "")},
     "notifications": {"webhook_url": "", "events": ["arrival", "departure", "face"], "public_url": ""},
+    # pan/tilt garage camera: preset name (or token) to return to at startup and every ptz_return_minutes; "" = leave it alone
+    "camera": {"ptz_preset": "", "ptz_profile": "profile_1", "ptz_return_minutes": 10},
     "driveway": {"enabled": True, "name": "Driveway", "rotate": 0, "area": [], "fps": 3,
                  "ptz_preset": "", "ptz_profile": "profile_1", "ptz_return_minutes": 10,
                  "park_seconds": 10, "move_fraction": 0.04},
@@ -1663,37 +1665,61 @@ def dw_step(frame):
     return out
 
 
-def dw_ptz_home():
-    """Send a pan/tilt camera back to its saved ONVIF preset (Tapo: port 2020, same Camera Account as RTSP)."""
-    m = re.match(r"^\w+://([^:@/]+):([^@/]*)@([^:/]+)", DW_URL)
-    preset = str(S["driveway"].get("ptz_preset") or "")
-    if not m or not preset:
+def ptz_home(url, cfg, label):
+    """Send a pan/tilt camera back to its saved ONVIF preset (Tapo: port 2020, same Camera Account as RTSP).
+    cfg["ptz_preset"] is the preset's name as saved in the camera's app (case-insensitive) or its token."""
+    m = re.match(r"^\w+://([^:@/]+):([^@/]*)@([^:/]+)", url or "")
+    want = str(cfg.get("ptz_preset") or "").strip()
+    if not m or not want:
         return
     import base64, hashlib, secrets, urllib.parse
     user, pw, host = urllib.parse.unquote(m.group(1)), urllib.parse.unquote(m.group(2)), m.group(3)
-    nonce = secrets.token_bytes(16)
-    created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + pw.encode()).digest()).decode()
-    sec = ('<Security xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken>'
-           f'<Username>{user}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest}</Password>'
-           f'<Nonce>{base64.b64encode(nonce).decode()}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{created}</Created>'
-           '</UsernameToken></Security>')
-    body = (f'<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{S["driveway"].get("ptz_profile", "profile_1")}</ProfileToken>'
-            f'<PresetToken>{preset}</PresetToken></GotoPreset>')
-    env = f'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header>{sec}</s:Header><s:Body>{body}</s:Body></s:Envelope>'
+    prof = cfg.get("ptz_profile", "profile_1")
+
+    def call(body):
+        nonce = secrets.token_bytes(16)
+        created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + pw.encode()).digest()).decode()
+        sec = ('<Security xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken>'
+               f'<Username>{user}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest}</Password>'
+               f'<Nonce>{base64.b64encode(nonce).decode()}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{created}</Created>'
+               '</UsernameToken></Security>')
+        env = f'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header>{sec}</s:Header><s:Body>{body}</s:Body></s:Envelope>'
+        return urllib.request.urlopen(urllib.request.Request(f"http://{host}:2020/onvif/service", env.encode(),
+                                                             {"Content-Type": "application/soap+xml"}), timeout=8).read().decode()
     try:
-        urllib.request.urlopen(urllib.request.Request(f"http://{host}:2020/onvif/service", env.encode(),
-                                                      {"Content-Type": "application/soap+xml"}), timeout=8).read()
+        # presets are looked up by name every time: deleting and re-saving one in the app gives it a new token
+        found = re.findall(r'token="([^"]+)".*?<(?:\w+:)?Name>([^<]*)<', call(
+            f'<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{prof}</ProfileToken></GetPresets>'), re.S)
+        token = next((t for t, n in found if n.strip().lower() == want.lower()), None) \
+            or next((t for t, _ in found if t == want), None)
+        if token is None:
+            ptz_state[label] = f"no preset named {want!r} (camera has {[n for _, n in found]})"
+            print(f"{label} ptz:", ptz_state[label], flush=True); return
+        call(f'<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{prof}</ProfileToken>'
+             f'<PresetToken>{token}</PresetToken></GotoPreset>')
+        if ptz_state.get(label) != f"ok {want}":
+            print(f"{label} ptz: back to preset {want!r} (token {token})", flush=True)
+        ptz_state[label] = f"ok {want}"
     except Exception as e:
-        print("driveway ptz preset failed:", repr(e)[:200], flush=True)
+        ptz_state[label] = f"error: {e!r}"[:200]
+        print(f"{label} ptz preset failed:", repr(e)[:200], flush=True)
 
 
-def dw_ptz_worker():
-    """A pan/tilt camera can be moved from its app or wander on its own; keep returning it to the preset."""
+ptz_state = {}
+
+
+def ptz_worker():
+    """A pan/tilt camera can be moved from its app, wander on its own or come back from a reboot aimed elsewhere,
+    and the door references and areas only fit one view: keep returning each camera to its preset."""
+    last = {}
     while True:
-        if dw_enabled() and S["driveway"].get("ptz_preset"):
-            dw_ptz_home()
-        time.sleep(max(60, 60 * float(S["driveway"].get("ptz_return_minutes", 10))))
+        for label, url, cfg, on in (("garage", URL, S.get("camera", {}), True),
+                                    ("driveway", DW_URL, S["driveway"], dw_enabled())):
+            every = max(60, 60 * float(cfg.get("ptz_return_minutes", 10)))
+            if on and cfg.get("ptz_preset") and time.time() - last.get(label, 0) >= every:
+                ptz_home(url, cfg, label); last[label] = time.time()
+        time.sleep(30)
 
 
 def dw_worker():
@@ -1798,7 +1824,7 @@ def stats():
                         "at_close": [nick(k) for k in (c["at_close"] or []) if nick(k)] if c["closed"] else None,
                         "changes": [{"vehicle": nick(x["vehicle"]), "change": x["change"], "time": x["time"]} for x in c["changes"] if nick(x["vehicle"])]})
         return {"site": SITE, "version": VERSION, "device": DEVNAME, "detector": "RT-DETR v2 R18", "ocr": "PP-OCR (RapidOCR)", "time": ts(t),
-                "verifier": {k: verifier[k] for k in ("state", "checked", "rejected", "relabelled", "timeouts", "ms")},
+                "verifier": {k: verifier[k] for k in ("state", "checked", "rejected", "relabelled", "timeouts", "ms")}, "ptz": dict(ptz_state),
                 "date": datetime.datetime.fromtimestamp(t, TZ).strftime("%A %b %d"),
                 "camera": {"up": live["up"], "fps": live["fps"], "ms": live["ms"]},
                 "cameras": [{"id": "garage", "name": "Garage", "up": live["up"], "fps": live["fps"], "ms": live["ms"], "objects": live["objects"]}]
@@ -2086,6 +2112,6 @@ if __name__ == "__main__":
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=ocr_worker, daemon=True).start()
     threading.Thread(target=dw_worker, daemon=True).start()
-    threading.Thread(target=dw_ptz_worker, daemon=True).start()
+    threading.Thread(target=ptz_worker, daemon=True).start()
     threading.Thread(target=faces_worker, daemon=True).start()
     ThreadingHTTPServer(("", 8080), H).serve_forever()

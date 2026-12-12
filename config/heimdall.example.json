@@ -17,6 +17,7 @@
             "min_face_px": 36, "aliases": {}},
   "summary": {"llm_url": "", "model": ""},
   "notifications": {"webhook_url": "", "public_url": "", "events": ["arrival", "departure", "face"]},
-  "driveway": {"enabled": true, "name": "Driveway", "rotate": 0, "fps": 3, "park_seconds": 10, "area": []},
+  "camera": {"ptz_preset": ""},
+  "driveway": {"enabled": true, "name": "Driveway", "rotate": 0, "fps": 3, "park_seconds": 10, "area": [], "ptz_preset": ""},
   "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500}
 }
