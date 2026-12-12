@@ -91,6 +91,7 @@
  .chip.arr{border-color:rgba(48,186,120,.6);color:var(--green)}.chip.dep{border-color:rgba(255,198,92,.6);color:var(--amber)}
  .arrow{color:var(--mut)}
  /* sightings */
+.cap .wrong{padding:0 6px;font-size:11px;line-height:16px;margin-left:4px}
  .lbx{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;align-items:center;justify-content:center;z-index:50;cursor:zoom-out;flex-direction:column;gap:10px}
  .lbx img{max-width:94vw;max-height:86vh;border-radius:10px;box-shadow:0 10px 40px rgba(0,0,0,.6)}
  .lbx .t{color:#dfe;font-size:15px}
@@ -268,10 +269,10 @@ async function tick(){
           <span class="arrow">→</span><span class="muted">at close</span>${c.at_close ? (c.at_close.map(x => `<span class="chip">${esc(x)}</span>`).join('') || '<span class="muted">none</span>') : '<span class="muted">…</span>'}</div>
         <div class="chips">${c.changes.map(x => `<span class="chip ${x.change === 'arrived' ? 'arr' : 'dep'}">${esc(x.vehicle)} ${x.change} ${x.time}</span>`).join('')}</div></div></div>`).join('')
         || '<div class="muted">No door cycles yet</div>'; }
-    const gk = d.sightings.map(s => s.id + (s.name || '')).join(',');
+    const gk = d.sightings.map(s => s.id + (s.name || '') + s.kind).join(',');
     if (gk !== lastGal){ lastGal = gk;
       $('gal').innerHTML = d.sightings.map(s => `<div class="sg"><img class="zoom" src="/snap/${s.id}.jpg" loading="lazy" onclick="zoom('/snap/${s.id}.jpg', '${esc(s.name || s.kind)} · ${esc(s.time)}')">
-        <div class="cap">${s.name ? '<b class="k-name">' + esc(s.name) + (s.guess ? '?' : '') + (s.kind !== 'person' ? ' <span class="muted">' + s.kind + '</span>' : '') + '</b>' : '<b class="k-' + s.kind + '">' + (s.count > 1 ? s.count + ' ' : '') + s.kind + (s.count > 1 ? 's' : '') + '</b>'}${s.camera && s.camera !== 'garage' ? '<span class="camtag">' + esc(s.camera) + '</span>' : ''} · ${s.time}</div></div>`).join('')
+        <div class="cap">${s.name ? '<b class="k-name">' + esc(s.name) + (s.guess ? '?' : '') + (s.kind !== 'person' ? ' <span class="muted">' + s.kind + '</span>' : '') + '</b>' : '<b class="k-' + s.kind + '">' + (s.count > 1 ? s.count + ' ' : '') + s.kind + (s.count > 1 ? 's' : '') + '</b>'}${s.camera && s.camera !== 'garage' ? '<span class="camtag">' + esc(s.camera) + '</span>' : ''} · ${s.time}${s.verified ? ' <span class="muted" title="Checked by the verifier">✓</span>' : ''}${s.box && !s.name && s.kind !== 'vehicle' ? ` <button class="ghost wrong" title="Wrong: nobody there. Removes this sighting and ignores that spot from now on" onclick="wrongSighting(${s.id})">✕</button>` : ''}</div></div>`).join('')
         || '<div class="muted">Nobody yet. Cats welcome.</div>'; }
     const ek = d.events.length + (d.events[0] ? d.events[0].time + d.events[0].text : '');
     if (ek !== window._ek) { window._ek = ek; $('events').innerHTML = d.events.map(e => `<div><span class="i">${ICON[e.kind] || '•'}</span><span class="t">${e.time}</span><span>${esc(e.text)}</span></div>`).join(''); }
@@ -281,6 +282,11 @@ async function tick(){
     $('known').innerHTML = pk.known.map(k => `<span class="who ${k.in_view ? 'on' : ''}">🙂 ${esc(k.name)}<span class="ls">${k.in_view ? 'here now' : (k.last_seen ? k.last_seen : 'not seen yet')}</span></span>`).join('');
     if (!d.llm){ $('btn-sum').disabled = true; $('sumhint').textContent = 'No LLM configured.'; }
   }catch(e){}
+}
+async function wrongSighting(id){
+  if (!confirm('Not a person or pet? This removes the sighting and ignores that spot on its camera from now on.')) return;
+  await fetch('/api/pets/ignore', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({sighting: id})});
+  lastGal = ''; tick();
 }
 tick(); setInterval(tick, 1000);
 // live view: fetch one frame at a time and swap only fully loaded frames (works in every browser, never goes black).

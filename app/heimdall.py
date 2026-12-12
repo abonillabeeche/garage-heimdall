@@ -17,7 +17,7 @@ Settings: built-in defaults < config file (HEIMDALL_CONFIG, JSON) < settings sav
 State (vehicles, door cycles, events, snapshots, door references) persists in DATA_DIR. Serves :8080 (UI + API) and
 :9100 (Prometheus metrics).
 """
-import collections, copy, datetime, glob, json, os, re, threading, time, urllib.request
+import collections, concurrent.futures, copy, datetime, glob, json, os, re, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
@@ -39,7 +39,7 @@ def _capped_session_options():   # RapidOCR has no thread setting; onnxruntime w
 
 ort.SessionOptions = _capped_session_options
 from rapidocr_onnxruntime import RapidOCR  # noqa: E402  (must come after the patch)
-from transformers import AutoImageProcessor, AutoModelForObjectDetection
+from transformers import AutoImageProcessor, AutoModel, AutoModelForObjectDetection, AutoProcessor
 
 VERSION = "0.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,7 +56,7 @@ DEFAULTS = {
     "site": {"name": "Garage", "timezone": "America/New_York"},
     "vehicles": [],
     "areas": {"door": [0.25, 0.24, 0.78, 0.79], "parking": [0.24, 0.24, 0.79, 0.84], "spots": ["left", "right"]},
-    "detection": {"fps": 5, "people": True, "cats": True, "dogs": True, "person_threshold": 0.45, "vehicle_threshold": 0.3,
+    "detection": {"fps": 5, "people": True, "cats": True, "dogs": True, "person_threshold": 0.45, "pet_threshold": 0.5, "vehicle_threshold": 0.3,
                   "person_cooldown": 60, "pet_cooldown": 90, "departure_window": 30, "min_frames": 3},
     "faces": {"enabled": bool(os.environ.get("QDRANT_URL")), "qdrant_url": os.environ.get("QDRANT_URL", ""),
               "collection": "face_embeddings", "threshold": 0.40, "min_face_px": 36, "aliases": {}, "refresh_seconds": 120,
@@ -68,6 +68,8 @@ DEFAULTS = {
                  "ptz_preset": "", "ptz_profile": "profile_1", "ptz_return_minutes": 10,
                  "park_seconds": 10, "move_fraction": 0.04},
     "retention": {"list_rows": 20, "events": 300, "snapshots": 800, "captures": 500},
+    # second opinion on every new person/pet sighting (SigLIP 2, zero-shot); slower than timeout_ms = keep the detector's label
+    "verifier": {"enabled": True, "timeout_ms": 2000},
 }
 EVENT_KINDS = ["door", "arrival", "departure", "absent", "person", "pet", "face", "vehicle", "capture"]
 COLORS = ["#7f9cb8", "#e0b25c", "#5cc4e0", "#d97ab8", "#8fd36b", "#f08a5d"]
@@ -119,7 +121,7 @@ def validate(s):
         if p and not 4 <= len(p) <= 8:
             err.append(f"plate {v.get('plate')!r} should have 4 to 8 letters/digits")
     d = s["detection"]
-    for k, lo, hi in (("fps", 1, 15), ("person_threshold", 0.1, 0.95), ("vehicle_threshold", 0.1, 0.95), ("person_cooldown", 5, 3600),
+    for k, lo, hi in (("fps", 1, 15), ("person_threshold", 0.1, 0.95), ("pet_threshold", 0.1, 0.95), ("vehicle_threshold", 0.1, 0.95), ("person_cooldown", 5, 3600),
                       ("pet_cooldown", 5, 3600), ("departure_window", 10, 600), ("min_frames", 1, 20)):
         if not isinstance(d.get(k), (int, float)) or not lo <= d[k] <= hi:
             err.append(f"detection.{k} must be between {lo} and {hi}")
@@ -203,6 +205,126 @@ proc = AutoImageProcessor.from_pretrained(MODELPATH)
 model = AutoModelForObjectDetection.from_pretrained(MODELPATH).to(dev).eval()
 _ocr = RapidOCR()
 ocr_lock = threading.Lock()
+
+# ---------------------------------------------------------------- verifier
+# The detector is fast but loose: hair, car seats, bushes and leaf shadows come out as people or cats. Before a person
+# or pet sighting is logged and announced, SigLIP 2 (zero-shot image-text matching) looks at the same crop the snapshot
+# shows and picks the closest description. It can drop the sighting (nothing there) or swap person <-> pet. If it is
+# not loaded, fails or takes longer than verifier.timeout_ms, the detector's label is used, so nothing is held back.
+VERIFY_PATH = os.environ.get("VERIFIER_PATH", "/models/siglip2-so400m-patch14-384")
+VERIFY_PROMPTS = {
+    "person": ["a photo of a person", "a photo of a person seen from behind", "a photo of a child riding a bicycle",
+               "a photo of a person partly hidden behind a car", "a photo of a person sitting in a car",
+               "a close-up photo of curly hair on a person's head", "a photo of the back of a person's head",
+               "a photo of blond hair on a person's head"],
+    "cat": ["a photo of a cat", "an infrared night photo of a cat", "a blurry photo of a cat walking"],
+    "dog": ["a photo of a dog", "an infrared night photo of a dog"],
+    "none": ["a photo of an empty car seat inside a car", "a dark photo of a car interior through the window",
+             "a photo of a golf cart seat", "a photo of a pickup truck bed", "a photo of an empty garage",
+             "a photo of a parked bicycle", "a photo of a fan", "a photo of tools on a shelf",
+             "a blurry photo of bushes and flowers", "a photo of leaf shadows on pavement", "a photo of an empty street",
+             "a photo of a bag on the ground"],
+}
+verifier = {"state": "off", "model": None, "proc": None, "tf": None, "groups": [], "checked": 0, "rejected": 0,
+            "relabelled": 0, "timeouts": 0, "ms": 0.0}
+verify_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="verify")
+verify_cache = []   # recent verdicts by camera + box, so a box that keeps flickering is judged once a minute, not every frame
+
+
+def verifier_load():
+    if not S.get("verifier", {}).get("enabled", True):
+        verifier["state"] = "off"; return
+    if not os.path.isdir(VERIFY_PATH):
+        verifier["state"] = f"no model at {VERIFY_PATH}"; print("verifier:", verifier["state"], flush=True); return
+    verifier["state"] = "loading"
+    try:
+        t0 = time.time()
+        vp = AutoProcessor.from_pretrained(VERIFY_PATH)
+        vm = AutoModel.from_pretrained(VERIFY_PATH, dtype=torch.float16 if dev == "cuda" else torch.float32).to(dev).eval()
+        texts = [x for v in VERIFY_PROMPTS.values() for x in v]
+        with gpu_lock, torch.no_grad():
+            tin = vp(text=texts, padding="max_length", max_length=64, return_tensors="pt").to(dev)
+            tf = vm.get_text_features(**tin); tf = getattr(tf, "pooler_output", tf)
+            tf = tf / tf.norm(dim=-1, keepdim=True)
+        verifier.update(model=vm, proc=vp, tf=tf, groups=[k for k, v in VERIFY_PROMPTS.items() for _ in v])
+        t1 = time.time()
+        _verify_scores(np.zeros((216, 384, 3), np.uint8))   # warm-up: ROCm/MIOpen compiles its kernels on the first image
+        verifier["state"] = "ready"
+        print(f"verifier: warm-up {time.time() - t1:.1f}s", flush=True)
+        print(f"verifier: SigLIP 2 ready in {time.time() - t0:.0f}s ({os.path.basename(VERIFY_PATH)}, {len(texts)} prompts)", flush=True)
+    except Exception as e:
+        verifier["state"] = f"error: {e!r}"[:200]; print("verifier:", verifier["state"], flush=True)
+
+
+def _verify_scores(img):
+    vm, vp = verifier["model"], verifier["proc"]
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    with gpu_lock, torch.no_grad():
+        inp = vp(images=rgb, return_tensors="pt").to(dev)
+        inp["pixel_values"] = inp["pixel_values"].to(verifier["tf"].dtype)
+        f = vm.get_image_features(**inp); f = getattr(f, "pooler_output", f)
+        f = f / f.norm(dim=-1, keepdim=True)
+        p = torch.sigmoid((f @ verifier["tf"].T) * vm.logit_scale.exp() + vm.logit_bias)[0].float().cpu().tolist()
+    out = {}
+    for g, v in zip(verifier["groups"], p):
+        out[g] = max(out.get(g, 0.0), v)
+    return out
+
+
+def verify(frame, box, label, cam):
+    """Second opinion on a detection about to become a sighting. Returns (label, scores): the detector's label, the
+    other species, or None for "nothing there". Unavailable, failing or slow: (label, None), i.e. the detector wins."""
+    if verifier["state"] != "ready":
+        return label, None
+    t = now()
+    verify_cache[:] = [c for c in verify_cache if t - c["t"] < 60]
+    hit = next((c for c in verify_cache if c["cam"] == cam and c["det"] == label and iou(c["box"], box) > 0.6), None)
+    if hit:
+        return hit["label"], hit["scores"]
+    crop = context_crop(frame, box)
+    if crop.size == 0:
+        return label, None
+    t0 = time.time()
+    fut = verify_pool.submit(_verify_scores, crop)
+    try:
+        sc = fut.result(timeout=S.get("verifier", {}).get("timeout_ms", 2000) / 1000)
+    except concurrent.futures.TimeoutError:
+        verifier["timeouts"] += 1
+        print(f"verify: {cam} {label} took too long: kept the detector's label", flush=True)
+        return label, None
+    except Exception as e:
+        print("verify error:", repr(e), flush=True)
+        return label, None
+    verifier["ms"] = round((time.time() - t0) * 1000)
+    verifier["checked"] += 1
+    best = max(sc, key=sc.get)
+    D = S["detection"]
+    if best == "none":
+        out = None
+    elif best == "person":
+        out = "person"
+    elif label in ("cat", "dog"):
+        out = label                       # cat vs dog: the detector's own species rules already applied
+    else:                                 # the detector said person, SigLIP sees a pet
+        out = best if D.get(best + "s") else ("cat" if D.get("cats") else ("dog" if D.get("dogs") else None))
+    if out is None:
+        verifier["rejected"] += 1
+    elif out != label:
+        verifier["relabelled"] += 1
+    scores = {k: round(v, 3) for k, v in sc.items()}
+    print(f"verify: {cam} {label} -> {out or 'nothing'} {scores} {verifier['ms']}ms", flush=True)
+    verify_cache.append({"cam": cam, "det": label, "box": list(box), "t": t, "label": out, "scores": scores})
+    return out, scores
+
+
+def pet_on_person(pb, persons):
+    """A "pet" box that is really part of a person: it overlaps a person box a lot, or sits in the person's upper half
+    (hair read as a cat). A cat at someone's feet sits in the lower half and is kept."""
+    for b in persons:
+        cx, cy = (pb[0] + pb[2]) / 2, (pb[1] + pb[3]) / 2
+        if iou(pb, b) > 0.3 or (b[0] <= cx <= b[2] and b[1] <= cy <= b[1] + 0.5 * (b[3] - b[1])):
+            return True
+    return False
 
 
 def ocr(*a, **k):   # one engine, two camera pipelines: serialize the calls
@@ -308,18 +430,21 @@ def event(kind, text, snap=None, **kw):
     notify(ev)
 
 
+def context_crop(frame, box):
+    """The box plus a margin, at least 16:9: what a snapshot shows, and what the verifier judges (context helps it)."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    bw = max(x2 - x1, (y2 - y1) * 16 / 9) * 1.6
+    bh = bw * 9 / 16
+    x1, x2 = int(max(0, cx - bw / 2)), int(min(w, cx + bw / 2))
+    y1, y2 = int(max(0, cy - bh / 2)), int(min(h, cy + bh / 2))
+    return frame[y1:y2, x1:x2]
+
+
 def snapshot(frame, box=None):
     i = nid()
-    img = frame
-    if box is not None:  # keep context: the box plus a margin, at least 16:9
-        h, w = frame.shape[:2]
-        x1, y1, x2, y2 = box
-        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-        bw = max(x2 - x1, (y2 - y1) * 16 / 9) * 1.6
-        bh = bw * 9 / 16
-        x1, x2 = int(max(0, cx - bw / 2)), int(min(w, cx + bw / 2))
-        y1, y2 = int(max(0, cy - bh / 2)), int(min(h, cy + bh / 2))
-        img = frame[y1:y2, x1:x2]
+    img = frame if box is None else context_crop(frame, box)
     cv2.imwrite(f"{DATA}/snaps/{i}.jpg", cv2.resize(img, (640, 360)), [cv2.IMWRITE_JPEG_QUALITY, 82])
     for f in sorted(glob.glob(f"{DATA}/snaps/*.jpg"), key=os.path.getmtime)[:-S["retention"]["snapshots"]]:
         os.remove(f)
@@ -634,6 +759,12 @@ def iou(a, b):
     return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i + 1e-6)
 
 
+def contained(a, b):
+    """Share of box a that lies inside box b."""
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    return ix * iy / ((a[2] - a[0]) * (a[3] - a[1]) + 1e-6)
+
+
 def inside(item_box, vbox):
     cx, cy = (item_box[0] + item_box[2]) / 2, (item_box[1] + item_box[3]) / 2
     return vbox[0] <= cx <= vbox[2] and vbox[1] + 0.3 * (vbox[3] - vbox[1]) <= cy <= vbox[3] + 20
@@ -642,6 +773,7 @@ def inside(item_box, vbox):
 tracks = []          # short-lived vehicle tracks: box, plate votes, text evidence, identity
 last_sight = collections.defaultdict(float)
 streak = collections.defaultdict(int)
+recent_people = []   # (t, [person boxes]) on the garage camera over the last 10 s
 spot_seen = {}
 live = {"jpg": None, "up": False, "fps": 0.0, "ms": 0, "objects": {}}
 NOPLATE_FRAMES = int(os.environ.get("NOPLATE_FRAMES", "30"))
@@ -741,7 +873,7 @@ PERSON_STATIC_SECONDS = int(os.environ.get("STATIC_PERSON_SECONDS", "120"))
 STATIC_TTL = 6 * 3600   # auto-learned object spots expire; ones marked with "Not a pet" are kept
 
 
-def pet_filter(dets, t):
+def pet_filter(dets, t, cam="garage"):
     """Drop pet/person boxes on objects that never move (a white fan read as a cat, a seat headrest read as a person).
     A box that keeps coming back to the same place (15+ hits over STATIC_SECONDS, gaps up to 2 min) is remembered as an object; it can also be marked by hand (POST /api/pets/ignore)."""
     static = st.setdefault("static_pets", [])
@@ -749,23 +881,23 @@ def pet_filter(dets, t):
     keep, ignored = [], []
     for d in dets:
         lab, b, sc = d
-        if any(iou(b, x["box"]) > 0.5 for x in static):
+        if any(x.get("camera", "garage") == cam and iou(b, x["box"]) > 0.5 for x in static):
             ignored.append(d); continue
         person = lab == "person"   # people stand still too: a person box must be near pixel-identical for longer
         need_s, need_iou = (PERSON_STATIC_SECONDS, 0.85) if person else (STATIC_SECONDS, 0.75)
-        c = next((c for c in pet_watch if c["person"] == person and iou(c["box"], b) > need_iou), None)
+        c = next((c for c in pet_watch if c["cam"] == cam and c["person"] == person and iou(c["box"], b) > need_iou), None)
         if c is None:
-            pet_watch.append({"box": b, "first": t, "last": t, "n": 1, "person": person})
+            pet_watch.append({"box": b, "first": t, "last": t, "n": 1, "person": person, "cam": cam})
         else:
             c.update(last=t, n=c["n"] + 1)
             if t - c["first"] >= need_s and c["n"] >= 15:   # detections flicker: count hits, not consecutive frames
                 with slock:
-                    static.append({"box": [round(v) for v in c["box"]], "since": ts(t, day=True), "t": t, "label": lab, "how": "auto"})
+                    static.append({"box": [round(v) for v in c["box"]], "since": ts(t, day=True), "t": t, "label": lab, "how": "auto", "camera": cam})
                 pet_watch.remove(c)
-                print(f"{lab} box at {[round(v) for v in b]} has not moved for {need_s}s: ignored as an object", flush=True)
+                print(f"{cam} {lab} box at {[round(v) for v in b]} has not moved for {need_s}s: ignored as an object", flush=True)
                 ignored.append(d); continue
         keep.append(d)
-    pet_watch[:] = [c for c in pet_watch if t - c["last"] < 120]   # an object is only detected now and then
+    pet_watch[:] = [c for c in pet_watch if c["cam"] != cam or t - c["last"] < 120]   # an object is only detected now and then
     return keep, ignored
 
 
@@ -797,7 +929,10 @@ def pet_name(frame, box, species):
     marked = [p for p in pets if p.get("white_markings")]
     plain = [p for p in pets if not p.get("white_markings")]
     if len(marked) == 1 and len(plain) == 1:
-        return (marked[0] if white >= float(os.environ.get("PET_WHITE_RATIO", "0.12")) else plain[0])["name"], white
+        cut, gap = float(os.environ.get("PET_WHITE_RATIO", "0.12")), float(os.environ.get("PET_WHITE_MARGIN", "0.04"))
+        if abs(white - cut) < gap:
+            return None, white   # too close to call: just "cat"
+        return (marked[0] if white >= cut else plain[0])["name"], white
     return None, white
 
 
@@ -941,8 +1076,18 @@ def step(frame):
     if D["cats"] != D["dogs"]:   # one species at home: the detector mixes cats and dogs up, so read either as that species
         only = "cat" if D["cats"] else "dog"
         dets = [(only if l in ("cat", "dog") else l, b, s) for l, b, s in dets]
-    pp_dets = merge([(l, b, s) for l, b, s in dets if l in kinds and s >= D["person_threshold"]])  # one label per object
+    pp_dets = merge([(l, b, s) for l, b, s in dets if l in kinds
+                     and s >= (D.get("pet_threshold", D["person_threshold"]) if l in ("cat", "dog") else D["person_threshold"])])  # one label per object
     pp_dets, ignored = pet_filter(pp_dets, t)
+    persons_now = [b for l, b, _ in pp_dets if l == "person"]
+    if persons_now:
+        recent_people.append((t, persons_now))
+    recent_people[:] = [x for x in recent_people if t - x[0] < 10]
+    near = [b for _, bs in recent_people for b in bs]
+    on_person = [d for d in pp_dets if d[0] in ("cat", "dog") and pet_on_person(d[1], near)]
+    if on_person:   # hair or a hoodie read as a cat: part of someone seen in the last 10 s
+        pp_dets = [d for d in pp_dets if d not in on_person]
+        ignored += on_person
     live["pets_now"] = [b for l, b, _ in pp_dets]
     for lab, b, sc in ignored:
         cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), (120, 120, 120), 2)
@@ -957,14 +1102,25 @@ def step(frame):
         if streak[lab] < D["min_frames"]:   # a blur in front of the lens is one frame; a real visitor stays a few
             continue
         if t - last_sight[lab] > (D["pet_cooldown"] if kind == "pet" else D["person_cooldown"]):
-            box = max((b for l, b, s in pp_dets if l == lab), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+            box, dsc = max(((b, s) for l, b, s in pp_dets if l == lab), key=lambda x: (x[0][2] - x[0][0]) * (x[0][3] - x[0][1]))
+            vlab, vsc = verify(frame, box, lab, "garage")
+            if vlab is None:
+                continue   # nothing there: no sighting; the verdict is cached for a minute
+            if vlab != lab:
+                if t - last_sight[vlab] <= (D["pet_cooldown"] if vlab in ("cat", "dog") else D["person_cooldown"]):
+                    last_sight[lab] = t
+                    continue
+                last_sight[vlab] = t
+                lab, n = vlab, 1
+                kind = "pet" if lab in ("cat", "dog") else "person"
             sid = snapshot(frame, box)
             pname, white = pet_name(frame, box, lab) if kind == "pet" and n == 1 else (None, 0.0)
             if kind == "pet":
                 print(f"pet seen: {lab} name={pname or '-'} white={white:.3f} box={[round(v) for v in box]}", flush=True)
             with slock:
                 st["sightings"].insert(0, {"id": sid, "kind": lab, "count": n, "time": ts(t, day=True), "t": t,
-                                           "door": "open" if is_open else "closed", "box": [round(v) for v in box]} | ({"name": pname, "guess": True} if pname else {}))
+                                           "door": "open" if is_open else "closed", "box": [round(v) for v in box], "det_score": round(dsc, 2)}
+                                     | ({"name": pname, "guess": True} if pname else {}) | ({"verified": vsc} if vsc else {}))
                 del st["sightings"][120:]
             c_seen.labels(lab).inc()
             what = {"person": "Person", "cat": "Cat", "dog": "Dog"}[lab] + ("s" if n > 1 else "")
@@ -1316,7 +1472,17 @@ def dw_step(frame):
     h, w = frame.shape[:2]
     diag = (w * w + h * h) ** 0.5
     lw = max(2, w // 400)
-    people = merge([(l, b, s) for l, b, s in dets if l == "person" and s >= D["person_threshold"] and dw_inside(poly, b)])
+    if D["cats"] != D["dogs"]:   # one species at home: read either as that species (as on the garage camera)
+        only = "cat" if D["cats"] else "dog"
+        dets = [(only if l in ("cat", "dog") else l, b, s) for l, b, s in dets]
+    pkinds = ({"person"} if D["people"] else set()) | ({"cat"} if D["cats"] else set()) | ({"dog"} if D["dogs"] else set())
+    pp = merge([(l, b, s) for l, b, s in dets if l in pkinds and dw_inside(poly, b)
+                and s >= (D.get("pet_threshold", D["person_threshold"]) if l in ("cat", "dog") else D["person_threshold"])])
+    pp, _ = pet_filter(pp, t, "driveway")   # a seat or headrest that never moves is learned as an object, like in the garage
+    parked = [tr["box"] for tr in dw["tracks"] if tr.get("state") == "parked"]
+    pp = [d for d in pp if not (d[0] == "person" and any(contained(d[1], vb_) > 0.7 for vb_ in parked))]   # a seat in a parked car
+    people = [d for d in pp if d[0] == "person"]
+    pets = [d for d in pp if d[0] != "person"]
     vb = merge([(l, b, s) for l, b, s in dets if l in ("car", "truck", "bus") and s >= D["vehicle_threshold"]
                 and (b[2] - b[0]) * (b[3] - b[1]) > 0.01 * w * h and dw_inside(poly, b)])   # keep big boxes: cars park nose to tail here
     # people: a known face is announced on its first match; the generic "person" event only when no face was named
@@ -1348,19 +1514,39 @@ def dw_step(frame):
                                                "camera": "driveway", "name": name, "score": round(sc, 2)})
                 c_faces.labels(name).inc()
                 event("face", f"{name} is in the {C['name'].lower()}", snap=sid, person=name, camera="driveway", score=round(sc, 2))
-    dw["streak"]["person"] = dw["streak"]["person"] + 1 if people else 0
-    if people and dw["streak"]["person"] >= D["min_frames"]:
-        if t - dw["last_sight"]["person"] > D["person_cooldown"] and not dw["faces"]:
-            box = max((b for _, b, _ in people), key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+    for _, b, sc in pets:
+        cv2.rectangle(out, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), COL["cat"], lw * 2)
+        cv2.putText(out, f"{_} {sc:.2f}", (int(b[0]) + 6, int(b[1]) + 34), cv2.FONT_HERSHEY_SIMPLEX, 1.2, COL["cat"], 3)
+    for lab in ("person", "cat", "dog"):
+        group = [d for d in pp if d[0] == lab]
+        dw["streak"][lab] = dw["streak"][lab] + 1 if group else 0
+        if not group or dw["streak"][lab] < D["min_frames"]:
+            continue
+        cool = D["pet_cooldown"] if lab != "person" else D["person_cooldown"]
+        if t - dw["last_sight"][lab] > cool and not (lab == "person" and dw["faces"]):
+            box, dsc = max(((b, s) for _, b, s in group), key=lambda x: (x[0][2] - x[0][0]) * (x[0][3] - x[0][1]))
+            vlab, vsc = verify(frame, box, lab, "driveway")
+            if vlab is None:
+                continue   # nothing there (a seat, a shadow): no sighting
+            n = len(group)
+            if vlab != lab:
+                if t - dw["last_sight"][vlab] <= (D["pet_cooldown"] if vlab != "person" else D["person_cooldown"]):
+                    dw["last_sight"][lab] = t
+                    continue
+                dw["last_sight"][vlab] = t
+                lab, n = vlab, 1
             sid = snapshot(frame, box)
             with slock:
-                st["sightings"].insert(0, {"id": sid, "kind": "person", "count": len(people), "time": ts(t, day=True), "t": t,
-                                           "camera": "driveway", "box": [round(v) for v in box]})
+                st["sightings"].insert(0, {"id": sid, "kind": lab, "count": n, "time": ts(t, day=True), "t": t, "camera": "driveway",
+                                           "box": [round(v) for v in box], "det_score": round(dsc, 2)} | ({"verified": vsc} if vsc else {}))
                 del st["sightings"][120:]
-            c_seen.labels("person").inc()
-            event("person", f"{len(people) if len(people) > 1 else ''} {'People' if len(people) > 1 else 'Person'} in the {C['name'].lower()}".strip(),
+            c_seen.labels(lab).inc()
+            what = {"person": "Person", "cat": "Cat", "dog": "Dog"}[lab]
+            if n > 1:
+                what = "People" if lab == "person" else what + "s"
+            event("person" if lab == "person" else "pet", f"{n if n > 1 else ''} {what} in the {C['name'].lower()}".strip(),
                   snap=sid, camera="driveway")
-        dw["last_sight"]["person"] = t
+        dw["last_sight"][lab] = t
     # vehicles: IoU tracks; a track that vanished recently at the same place is the same (parked) vehicle
     seen_now, quiet = [], t - dw.get("started", t) < 60   # just (re)started: parked vehicles are learned, not announced
     for _, b, sc in vb:
@@ -1612,6 +1798,7 @@ def stats():
                         "at_close": [nick(k) for k in (c["at_close"] or []) if nick(k)] if c["closed"] else None,
                         "changes": [{"vehicle": nick(x["vehicle"]), "change": x["change"], "time": x["time"]} for x in c["changes"] if nick(x["vehicle"])]})
         return {"site": SITE, "version": VERSION, "device": DEVNAME, "detector": "RT-DETR v2 R18", "ocr": "PP-OCR (RapidOCR)", "time": ts(t),
+                "verifier": {k: verifier[k] for k in ("state", "checked", "rejected", "relabelled", "timeouts", "ms")},
                 "date": datetime.datetime.fromtimestamp(t, TZ).strftime("%A %b %d"),
                 "camera": {"up": live["up"], "fps": live["fps"], "ms": live["ms"]},
                 "cameras": [{"id": "garage", "name": "Garage", "up": live["up"], "fps": live["fps"], "ms": live["ms"], "objects": live["objects"]}]
@@ -1830,13 +2017,28 @@ class H(BaseHTTPRequestHandler):
             save_appearance()
             self.jsend(200, {"ok": True, "references": {k: len(v) for k, v in appear["refs"].items()}})
         elif p == "/api/pets/ignore":
-            b = (self.body() or {}).get("box")
-            boxes = [b] if isinstance(b, list) and len(b) == 4 else list(live.get("pets_now", []))
+            body = self.body() or {}
+            b, cam, sg = body.get("box"), body.get("camera") or "garage", body.get("sighting")
             with slock:
+                if sg is not None:   # "wrong" on a sighting: ignore its spot on its camera and remove it from the list
+                    x = next((x for x in st["sightings"] if str(x["id"]) == str(sg)), None)
+                    if x is None or not x.get("box"):
+                        self.jsend(404, {"error": "no such sighting with a box"}); return
+                    b, cam = x["box"], x.get("camera", "garage")
+                    st["sightings"].remove(x)
+                boxes = [b] if isinstance(b, list) and len(b) == 4 else list(live.get("pets_now", []))
                 for bx in boxes:
-                    st.setdefault("static_pets", []).append({"box": [round(float(v)) for v in bx], "since": ts(now(), day=True), "how": "manual"})
+                    st.setdefault("static_pets", []).append({"box": [round(float(v)) for v in bx], "since": ts(now(), day=True), "how": "manual", "camera": cam})
             save()
-            self.jsend(200, {"ok": True, "ignored": len(boxes), "static_pets": st["static_pets"]})
+            self.jsend(200, {"ok": True, "ignored": len(boxes), "camera": cam, "static_pets": st["static_pets"]})
+        elif p == "/api/sightings/delete":
+            sg = (self.body() or {}).get("id")
+            with slock:
+                n = len(st["sightings"])
+                st["sightings"] = [x for x in st["sightings"] if str(x["id"]) != str(sg)]
+                gone = n - len(st["sightings"])
+            save()
+            self.jsend(200 if gone else 404, {"ok": bool(gone)})
         elif p == "/api/pets/clear":
             with slock:
                 st["static_pets"] = []
@@ -1880,6 +2082,7 @@ if __name__ == "__main__":
     print(f"Garage Heimdall {VERSION} '{SITE}': RT-DETR on {DEVNAME}, vehicles {list(VEH)}", flush=True)
     detect(np.zeros((720, 1280, 3), np.uint8)); ocr(np.zeros((64, 256, 3), np.uint8))
     start_http_server(9100)
+    threading.Thread(target=verifier_load, daemon=True).start()   # sightings use the detector alone until it is ready
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=ocr_worker, daemon=True).start()
     threading.Thread(target=dw_worker, daemon=True).start()

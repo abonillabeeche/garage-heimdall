@@ -26,6 +26,9 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt && \
 #  - PP-OCR (Apache-2.0) ships inside rapidocr-onnxruntime
 RUN python3 -c "from transformers import AutoImageProcessor as P, AutoModelForObjectDetection as M; r='PekingU/rtdetr_v2_r18vd'; \
 P.from_pretrained(r).save_pretrained('/models/rtdetr_v2_r18vd'); M.from_pretrained(r).save_pretrained('/models/rtdetr_v2_r18vd')" && rm -rf /root/.cache
+#  - SigLIP 2 so400m (Apache-2.0), fp16: zero-shot second opinion on person/pet sightings (VERIFIER_PATH)
+RUN python3 -c "import torch; from transformers import AutoModel as M, AutoProcessor as P; r='google/siglip2-so400m-patch14-384'; \
+P.from_pretrained(r).save_pretrained('/models/siglip2-so400m-patch14-384'); M.from_pretrained(r, dtype=torch.float16).save_pretrained('/models/siglip2-so400m-patch14-384')" && rm -rf /root/.cache
 RUN mkdir -p /models/face && python3 -c "import urllib.request as u, os; b='https://github.com/opencv/opencv_zoo/raw/main/models/'; \
 [u.urlretrieve(b + d + '/' + f, '/models/face/' + f) for d, f in (('face_detection_yunet', 'face_detection_yunet_2023mar.onnx'), ('face_recognition_sface', 'face_recognition_sface_2021dec.onnx'))]; \
 assert all(os.path.getsize('/models/face/' + f) > 200000 for f in os.listdir('/models/face'))"
